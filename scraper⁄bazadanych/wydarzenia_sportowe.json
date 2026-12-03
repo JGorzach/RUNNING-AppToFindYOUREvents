@@ -22,61 +22,6 @@
     "first_seen": "2026-11-25T17:24:18"
   },
   {
-    "title": "ORLEN TSK ROŚ PISZ CUP",
-    "event_date": "2026-12-06",
-    "time": "10:00",
-    "location": "Hala Szkoła Podstawowa nr 1 w Piszu (ul. Klementowskiego 2)",
-    "discipline": "Koszykówka",
-    "url": "http://www.pisz.pl/pl/aktualnosc/3783",
-    "summary": "W dniu 6 grudnia 2026 roku odbędzie się turniej koszykówki dzieci ORLEN TSK ROŚ PISZ CUP dla roczników 2018–2019 w hali SP 1 w Piszu.",
-    "source_page": "http://www.pisz.pl/pl/lista-aktualnosci",
-    "first_seen": "2026-12-03T17:03:05"
-  },
-  {
-    "title": "Puchar Polski w Kolarstwie Przełajowym",
-    "event_date": "2026-12-12",
-    "time": "09:00",
-    "location": "Ełk",
-    "discipline": "kolarstwo",
-    "url": "https://mosir.elk.pl/imprezy/puchar-polski-w-kolarstwie-przelajowym/",
-    "summary": "Mistrzostwa LZS i Puchar Polski w Kolarstwie Przełajowym odbywające się 12-13 grudnia 2026 roku.",
-    "source_page": "https://mosir.elk.pl/kalendarz-imprez",
-    "first_seen": "2026-12-03T16:16:59"
-  },
-  {
-    "title": "Puchar Polski w Kolarstwie Przełajowym",
-    "event_date": "2026-12-12",
-    "time": "09:00",
-    "location": "ul. Parkowa",
-    "discipline": "Kolarstwo",
-    "url": "https://www.elk.pl/wydarzenia-wpis/4353/puchar-polski-w-kolarstwie-przelajowym",
-    "summary": "Zapowiedź Pucharu Polski w Kolarstwie Przełajowym odbywającego się w dniach 12-13 grudnia 2026 roku.",
-    "source_page": "https://www.elk.pl/wydarzenia",
-    "first_seen": "2026-12-03T17:03:05"
-  },
-  {
-    "title": "Master Liga: Turniej Halowej Piłki Nożnej",
-    "event_date": "2026-12-17",
-    "time": null,
-    "location": null,
-    "discipline": "piłka nożna",
-    "url": null,
-    "summary": "Turniej halowej piłki nożnej odbywający się w dniach 17-20 grudnia 2026 roku.",
-    "source_page": "https://mosir.elk.pl/kalendarz-imprez",
-    "first_seen": "2026-12-03T16:16:59"
-  },
-  {
-    "title": "Zimowa Liga Halowa Giżycko 2026",
-    "event_date": "2027-01-01",
-    "time": "16:00",
-    "location": "Hala Sportowa SP.4",
-    "discipline": "piłka nożna",
-    "url": "https://www.gizycko.pl/zimowa-liga-halowa-gizycko-2026-/",
-    "summary": "Ruszają zapisy do Zimowej Ligi Halowej Giżycko 2026/2027 dla drużyn (wiek 15+, skład 4+1), wpisowe wynosi 200 zł od drużyny.",
-    "source_page": "https://www.gizycko.pl/sport",
-    "first_seen": "2026-11-26T21:31:55"
-  },
-  {
     "title": "Ełcka Zmarzlina 2027",
     "event_date": "2027-01-09",
     "time": "08:00",
@@ -86,17 +31,6 @@
     "summary": "Ełcki Maraton Pieszy na Orientację – Ełcka Zmarzlina 2027 na dystansach TP 50 km i TP 25 km.",
     "source_page": "https://www.elk.pl/wydarzenia",
     "first_seen": "2026-11-25T17:46:26"
-  },
-  {
-    "title": "Bieg Piekarczyka",
-    "event_date": "2027-06-05",
-    "time": null,
-    "location": "Elbląg",
-    "discipline": "bieganie",
-    "url": "https://biegpiekarczyka.pl/",
-    "summary": "18. Elbląski Bieg Piekarczyka odbędzie się w dniach 5-6 czerwca 2027 r., oferując m.in. premierowy półmaraton, dystanse 5 i 10 km oraz Mini Bieg Piekarczyka.",
-    "source_page": "https://mosir.elblag.eu/wydarzenia-sportowe",
-    "first_seen": "2026-12-03T16:11:55"
   },
   {
     "title": "X BIEG NOCY LISTOPADOWEJ",
