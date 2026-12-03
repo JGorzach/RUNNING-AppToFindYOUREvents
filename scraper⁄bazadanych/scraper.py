@@ -7,9 +7,11 @@ import random
 import re
 import socket
 import sqlite3
+import time
 from datetime import date, datetime, timedelta
 from typing import Literal, Optional
 from urllib.parse import urljoin, urlparse
+from urllib.robotparser import RobotFileParser
 
 import httpx
 import litellm
@@ -25,10 +27,9 @@ from crawl4ai import (
 from litellm import acompletion
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
-# Wycisza banery "LiteLLM.Info: If you need to debug..." przy chwilowych błędach 429/503
 litellm.suppress_debug_info = True
 
-# Opcjonalne wczytywanie GEMINI_API_KEY z pliku .env (jeśli zainstalowano python-dotenv)
+# Wczytywanie GEMINI_API_KEY i CONTACT_EMAIL z pliku .env
 try:
     from dotenv import load_dotenv
     load_dotenv()
@@ -40,32 +41,37 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "wydarzenia.db")
 OUTPUT_JSON = os.path.join(BASE_DIR, "wydarzenia_sportowe.json")
 
-# Modele LLM:
-# - tekst: szybki i pojemny flash-lite
-# - plakaty: najpierw 3.8-flash (lepszy OCR), przy 503/429/404 automatyczny fallback na 3.5-flash-lite
+# Uczciwy User-Agent z danymi kontaktowymi z .env
+CONTACT_EMAIL = os.getenv("CONTACT_EMAIL", "kontakt-nie-ustawiono@example.com")
+BOT_USER_AGENT = f"GminySportEventsAggregator/1.3 (+mailto:{CONTACT_EMAIL})"
+
+# Modele LLM (dla plakatów najpierw szybszy i mniej obciążony 3.5-flash-lite, fallback na 3.8-flash)
 MODEL_PROVIDER = "gemini/gemini-3.5-flash-lite"
 POSTER_MODELS = [
     "gemini/gemini-3.5-flash-lite",
     "gemini/gemini-3.8-flash",
 ]
 
-# Limity pod darmowy plan API (RPM / RPD)
-BATCH_LIMIT = 15                  # Ile źródeł z tabeli 'sources' sprawdzić w jednym uruchomieniu
-DELAY_AFTER_LLM_CALL = (6.0, 8.5) # Pauza w sekundach po faktycznym zapytaniu do API
-MAX_RETRIES = 3                   # Próby dla ekstrakcji tekstu (429 / 503)
-POSTER_RETRIES_PER_MODEL = 2      # Próby na jeden model plakatu zanim przełączy na zapasowy
+# Limity pod darmowy plan API oraz etykieta sieciowa (pacing + Crawl-delay)
+BATCH_LIMIT = 15
+DELAY_AFTER_LLM_CALL = (6.0, 8.5)        # Pauza po wywołaniu Gemini (RPM)
+DELAY_BETWEEN_UNCHANGED_PAGES = (1.5, 3.0)  # Pauza grzecznościowa nawet gdy strona się nie zmieniła
+MIN_DOMAIN_POLITE_DELAY = 2.0            # Minimalny odstęp między kolejnymi żądaniami do tej samej gminy
+MAX_CRAWL_DELAY = 30.0                   # Maksymalny honorowany Crawl-delay z robots.txt
+MAX_LLM_HTML_CHARS = 25_000              # Przycinanie zbyt ciężkich archiwów (chroni limit 250k TPM)
+
+MAX_RETRIES = 3
+POSTER_RETRIES_PER_MODEL = 2
 BASE_BACKOFF_SECONDS = 15.0
 MAX_DETAIL_PAGES_PER_SITE = 10
 MAX_POSTERS_PER_EVENT = 3
-SPA_JS_DELAY_SECONDS = 2.0        # Czas na wyrenderowanie stron SPA / JS (np. orzysz.pl)
+SPA_JS_DELAY_SECONDS = 2.0
 
-# Lista awaryjna — używana wyłącznie wtedy, gdy tabela 'sources' w bazie jest pusta
 FALLBACK_URLS = [
     "https://gminadywity.pl/aktualnosci",
     "https://osir.olsztyn.pl/aktualnosci",
 ]
 
-# Limity i filtry obrazków plakatów
 MIN_POSTER_BYTES = 15_000      # 15 KB
 MAX_POSTER_BYTES = 8_000_000   # 8 MB
 ALLOWED_IMAGE_MIMES = {"image/jpeg", "image/jpg", "image/png", "image/webp"}
@@ -84,6 +90,78 @@ BOOST_IMAGE_KEYWORDS = (
 
 class DailyQuotaExhaustedError(Exception):
     """Wyjątek rzucany po wyczerpaniu dziennego limitu zapytań (RPD)."""
+
+
+# --- OBSŁUGA ROBOTS.TXT I CRAWL-DELAY NA POZIOMIE DOMENY ---
+class RobotsGuard:
+    """Buforuje robots.txt na domenę i egzekwuje Disallow oraz Crawl-delay między żądaniami."""
+
+    def __init__(self, user_agent: str):
+        self.user_agent = user_agent
+        # origin -> (RobotFileParser | None, crawl_delay, is_restricted)
+        self._cache: dict[str, tuple[Optional[RobotFileParser], float, bool]] = {}
+        self._last_hit_by_origin: dict[str, float] = {}
+
+    def _origin(self, url: str) -> str:
+        parsed = urlparse(url)
+        return f"{parsed.scheme}://{parsed.netloc}".lower()
+
+    async def _load_origin(self, origin: str) -> tuple[Optional[RobotFileParser], float, bool]:
+        if origin in self._cache:
+            return self._cache[origin]
+
+        robots_url = f"{origin}/robots.txt"
+        try:
+            async with httpx.AsyncClient(
+                follow_redirects=True,
+                timeout=8.0,
+                headers={"User-Agent": self.user_agent},
+                verify=False,
+            ) as client:
+                resp = await client.get(robots_url)
+
+            self._last_hit_by_origin[origin] = time.monotonic()
+
+            if resp.status_code == 200:
+                rp = RobotFileParser()
+                rp.set_url(robots_url)
+                rp.parse(resp.text.splitlines())
+                raw_delay = rp.crawl_delay(self.user_agent)
+                if raw_delay is None:
+                    raw_delay = rp.crawl_delay("*")
+                delay = min(float(raw_delay), MAX_CRAWL_DELAY) if raw_delay else 0.0
+                entry = (rp, delay, False)
+            elif resp.status_code in (401, 403) or resp.status_code >= 500:
+                entry = (None, 0.0, True)
+            else:
+                entry = (None, 0.0, False)
+        except httpx.HTTPError:
+            entry = (None, 0.0, False)
+
+        self._cache[origin] = entry
+        return entry
+
+    async def can_fetch(self, url: str) -> tuple[bool, float]:
+        """Zwraca (czy_dozwolone, crawl_delay_w_sekundach)."""
+        origin = self._origin(url)
+        rp, delay, restricted = await self._load_origin(origin)
+        if restricted:
+            return False, 0.0
+        if rp is None:
+            return True, delay
+        return rp.can_fetch(self.user_agent, url), delay
+
+    async def wait_for_domain(self, url: str, crawl_delay: float = 0.0) -> None:
+        """Pilnuje odstępu między żądaniami do tego samego serwera (min. 2s lub Crawl-delay)."""
+        origin = self._origin(url)
+        required_gap = max(MIN_DOMAIN_POLITE_DELAY, min(crawl_delay, MAX_CRAWL_DELAY))
+        last_hit = self._last_hit_by_origin.get(origin)
+        if last_hit is not None:
+            elapsed = time.monotonic() - last_hit
+            remaining = required_gap - elapsed
+            if remaining > 0:
+                await asyncio.sleep(remaining + random.uniform(0.1, 0.4))
+        self._last_hit_by_origin[origin] = time.monotonic()
 
 
 # --- MODELE DANYCH (PYDANTIC + FILTR TYPU ARTYKUŁU) ---
@@ -168,7 +246,6 @@ class EventDetails(BaseModel):
 
 # --- SANITYZACJA URL, DNS I FILTRY DAT ---
 def sanitize_url(raw_url: Optional[str], base_url: Optional[str] = None) -> Optional[str]:
-    """Wyciąga czysty adres HTTP/HTTPS (obsługuje format Markdown [tekst](url) i linki względne)."""
     if not raw_url or not isinstance(raw_url, str):
         return None
 
@@ -206,7 +283,6 @@ def is_domain_resolvable(url: str) -> bool:
 
 
 def is_past_event(event_date: Optional[str]) -> bool:
-    """Zwraca True, jeśli data wydarzenia jest starsza niż wczoraj."""
     if not event_date or not isinstance(event_date, str):
         return False
     match = re.search(r"\d{4}-\d{2}-\d{2}", event_date)
@@ -220,7 +296,6 @@ def is_past_event(event_date: Optional[str]) -> bool:
 
 
 def has_past_year_in_url(url: Optional[str]) -> bool:
-    """Wykrywa archiwalne wpisy po roku w ścieżce URL (np. /2024/06/...), oszczędzając API."""
     if not url:
         return False
     path = urlparse(url).path
@@ -261,11 +336,6 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
 
 
 def load_urls_from_db(db_path: str = DB_PATH, batch_limit: int = BATCH_LIMIT) -> list[str]:
-    """
-    Pobiera aktywne źródła z tabeli 'sources':
-    1) najpierw niesprawdzone jeszcze strony z priorytetem OSiR -> obiekt_sportowy -> GOK -> gmina,
-    2) gdy wszystkie były już raz sprawdzone, rotuje sprawiedliwie od najdawniej sprawdzanych.
-    """
     conn = init_db(db_path)
     try:
         has_sources = conn.execute(
@@ -312,7 +382,6 @@ def load_urls_from_db(db_path: str = DB_PATH, batch_limit: int = BATCH_LIMIT) ->
 
 
 def record_source_failure(conn: sqlite3.Connection, url: str) -> None:
-    """Zlicza błędy pobierania strony; po 2 błędach wyłącza martwe źródło z kolejki."""
     try:
         conn.execute(
             """
@@ -323,6 +392,14 @@ def record_source_failure(conn: sqlite3.Connection, url: str) -> None:
             """,
             (url,),
         )
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass
+
+
+def mark_source_robots_blocked(conn: sqlite3.Connection, url: str) -> None:
+    try:
+        conn.execute("UPDATE sources SET status = 'robots_blocked' WHERE url = ?", (url,))
         conn.commit()
     except sqlite3.OperationalError:
         pass
@@ -342,7 +419,6 @@ def compute_content_hash(markdown_text: str) -> str:
 
 
 def make_event_key(event: SportEvent, source_page: str) -> str:
-    """Buduje klucz deduplikacji bez nadpisywania różnych wydarzeń pod tym samym linkiem."""
     clean_url = (event.url or "").split("#")[0].strip().rstrip("/").lower()
     clean_source = source_page.split("#")[0].strip().rstrip("/").lower()
     norm_title = re.sub(r"\s+", " ", event.title).strip().lower()
@@ -451,7 +527,7 @@ def export_db_to_json(conn: sqlite3.Connection, output_file: str = OUTPUT_JSON) 
     return len(data)
 
 
-# --- STRATEGIE LLM (TEKST, CHUNKING WYŁĄCZONY) ---
+# --- STRATEGIE LLM (TEKST) ---
 def _get_api_key() -> str:
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
@@ -487,7 +563,7 @@ def build_list_strategy() -> LLMExtractionStrategy:
         extraction_type="schema",
         instruction=instruction,
         input_format="markdown",
-        apply_chunking=False,  # Cała strona idzie w 1 zapytaniu — nie podwaja zużycia RPM
+        apply_chunking=False,
         extra_args={"temperature": 0.0},
     )
 
@@ -526,7 +602,6 @@ def build_detail_strategy() -> LLMExtractionStrategy:
 
 
 def _is_retryable_api_error(text: str) -> bool:
-    """Wykrywa limity RPM (429) oraz chwilowe przeciążenia serwerów Gemini (500/502/503/504)."""
     lower = text.lower()
     return any(
         t in lower
@@ -547,7 +622,25 @@ def _is_model_not_found(text: str) -> bool:
     return "404" in lower or "notfounderror" in lower or "no longer available" in lower
 
 
-# --- WIELOOBRAZKOWY ODCZYT PLAKATÓW (BEAUTIFULSOUP + FALLBACK MODELI) ---
+def _extract_retry_delay_seconds(error_text: str) -> Optional[float]:
+    """Odczytuje dokładny czas oczekiwania z odpowiedzi API Google (np. 'Please retry in 33.8s')."""
+    match = re.search(r"retry in (\d+(?:\.\d+)?)s", error_text, flags=re.IGNORECASE)
+    if match:
+        return float(match.group(1)) + 2.0
+    match_json = re.search(r'"retryDelay"\s*:\s*"(\d+)s"', error_text)
+    if match_json:
+        return float(match_json.group(1)) + 2.0
+    return None
+
+
+def trim_html_for_llm(cleaned_html: str, max_chars: int = MAX_LLM_HTML_CHARS) -> str:
+    """Usuwa ciężkie SVG/base64 i przycina zbyt długie archiwa (najnowsze wpisy są na górze)."""
+    no_svg = re.sub(r"<svg\b[^>]*>.*?</svg>", "", cleaned_html, flags=re.IGNORECASE | re.DOTALL)
+    no_b64 = re.sub(r"data:image/[^\"'\s)]+", "", no_svg, flags=re.IGNORECASE)
+    return no_b64[:max_chars]
+
+
+# --- WIELOOBRAZKOWY ODCZYT PLAKATÓW (Z ROBOTS.TXT I FALLBACKIEM MODELI) ---
 def _is_candidate_image_url(url: str, alt: str = "") -> bool:
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
@@ -588,7 +681,6 @@ def select_poster_candidates_from_html(
     base_url: str,
     max_candidates: int = MAX_POSTERS_PER_EVENT,
 ) -> list[str]:
-    """Szuka pełnych plakatów wyłącznie w głównej treści artykułu (bez nagłówka i paska bocznego)."""
     soup = BeautifulSoup(html_content, "html.parser")
 
     for tag in soup.select("header, footer, nav, aside, .sidebar, .menu, .cookie, #cookie"):
@@ -670,11 +762,12 @@ def select_poster_candidates_from_html(
 async def download_posters_as_data_urls(
     candidates: list[str],
     referer: str,
+    robots_guard: RobotsGuard,
     max_images: int = MAX_POSTERS_PER_EVENT,
 ) -> list[tuple[str, str]]:
-    """Pobiera do max_images poprawnych plakatów (verify=False obsługuje niepełne SSL gmin)."""
+    """Pobiera plakaty z poszanowaniem robots.txt, Crawl-delay i uczciwego User-Agent."""
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "User-Agent": BOT_USER_AGENT,
         "Referer": referer,
     }
     downloaded: list[tuple[str, str]] = []
@@ -685,6 +778,14 @@ async def download_posters_as_data_urls(
         for img_url in candidates:
             if len(downloaded) >= max_images:
                 break
+
+            allowed, crawl_delay = await robots_guard.can_fetch(img_url)
+            if not allowed:
+                print(f"    [PLAKAT ROBOTS.TXT] Pominięto obrazek zablokowany w robots.txt: {img_url}")
+                continue
+
+            await robots_guard.wait_for_domain(img_url, crawl_delay)
+
             try:
                 resp = await client.get(img_url)
                 if resp.status_code != 200:
@@ -726,11 +827,6 @@ async def extract_details_from_posters_with_retry(
     posters: list[tuple[str, str]],
     event_title: str,
 ) -> tuple[Optional[EventDetails], bool]:
-    """
-    Wysyła do 3 grafik w 1 zapytaniu multimodalnym z automatycznym fallbackiem modeli
-    (3.8-flash -> 3.5-flash-lite).
-    Zwraca: (EventDetails lub None, czy_wystąpił_błąd_przejściowy_API).
-    """
     today = date.today().isoformat()
     prompt = f"""
     Dzisiejsza data to {today}.
@@ -797,14 +893,18 @@ async def extract_details_from_posters_with_retry(
                     if has_fallback:
                         print(f"    [PLAKAT] Limit dzienny na {model_name} — przełączam na zapasowy...")
                         break
-                    transient_error = True
-                    print(f"    [PLAKAT] Limit dzienny wyczerpany dla wszystkich modeli plakatowych.")
+                    print("    [PLAKAT] Limit dzienny wyczerpany dla wszystkich modeli plakatowych.")
                     return None, True
 
                 if _is_retryable_api_error(error_text):
                     transient_error = True
                     if attempt < POSTER_RETRIES_PER_MODEL - 1:
-                        wait_time = BASE_BACKOFF_SECONDS * (2**attempt) + random.uniform(1.0, 4.0)
+                        suggested = _extract_retry_delay_seconds(error_text)
+                        wait_time = (
+                            suggested
+                            if suggested
+                            else (BASE_BACKOFF_SECONDS * (2**attempt) + random.uniform(1.0, 4.0))
+                        )
                         print(
                             f"    [429/503 PLAKAT {model_name}] Czekam {wait_time:.1f} s "
                             f"(próba {attempt + 1}/{POSTER_RETRIES_PER_MODEL})..."
@@ -830,7 +930,8 @@ async def extract_from_html_with_retry(
     cleaned_html: str,
     llm_cfg: CrawlerRunConfig,
 ) -> Optional[list[dict]]:
-    raw_url = f"raw:{cleaned_html}"
+    trimmed_html = trim_html_for_llm(cleaned_html)
+    raw_url = f"raw:{trimmed_html}"
 
     for attempt in range(MAX_RETRIES + 1):
         error_text = ""
@@ -864,8 +965,16 @@ async def extract_from_html_with_retry(
             raise DailyQuotaExhaustedError(error_text)
 
         if _is_retryable_api_error(error_text) and attempt < MAX_RETRIES:
-            wait_time = BASE_BACKOFF_SECONDS * (2**attempt) + random.uniform(1.0, 4.0)
-            print(f"  [429/503] Limit lub przeciążenie — czekam {wait_time:.1f} s (próba {attempt + 1}/{MAX_RETRIES})...")
+            suggested = _extract_retry_delay_seconds(error_text)
+            wait_time = (
+                suggested
+                if suggested
+                else (BASE_BACKOFF_SECONDS * (2**attempt) + random.uniform(1.0, 4.0))
+            )
+            print(
+                f"  [429/503] Limit lub przeciążenie — czekam {wait_time:.1f} s "
+                f"(próba {attempt + 1}/{MAX_RETRIES})..."
+            )
             await asyncio.sleep(wait_time)
             continue
 
@@ -891,18 +1000,21 @@ async def enrich_event_from_detail_page(
     event: SportEvent,
     detail_fetch_cfg: CrawlerRunConfig,
     detail_llm_cfg: CrawlerRunConfig,
+    robots_guard: RobotsGuard,
 ) -> tuple[int, bool, bool, bool]:
-    """
-    Wchodzi w podstronę wydarzenia, weryfikuje czy to nadchodzące wydarzenie sportowe,
-    uzupełnia dane z tekstu, a przy brakach analizuje do 3 plakatów z fallbackiem modeli.
-    Zwraca: (liczba_zapytań_LLM, czy_użyto_plakatu, czy_zachować_wydarzenie, czy_błąd_przejściowy).
-    """
     if not event.url:
         return 0, False, True, False
 
     if not await asyncio.to_thread(is_domain_resolvable, event.url):
         print(f"    [BŁĄD DNS] Nieosiągalna podstrona: {event.url}")
         return 0, False, True, False
+
+    allowed, crawl_delay = await robots_guard.can_fetch(event.url)
+    if not allowed:
+        print(f"    [ROBOTS.TXT] Podstrona zablokowana w robots.txt — pomijam: {event.url}")
+        return 0, False, True, False
+
+    await robots_guard.wait_for_domain(event.url, crawl_delay)
 
     print(f"    -> Sprawdzam podstronę: {event.url}")
     page_res = await crawler.arun(url=event.url, config=detail_fetch_cfg)
@@ -938,13 +1050,15 @@ async def enrich_event_from_detail_page(
         print(f"    [ODFILTROWANO] Wydarzenie już się odbyło ({event.event_date}).")
         return llm_calls, False, False, False
 
-    # KROK 2B: Wieloobrazkowy fallback na plakaty (gdy w tekście nadal brakuje daty/godziny/miejsca)
+    # KROK 2B: Wieloobrazkowy fallback na plakaty (z poszanowaniem robots.txt i Crawl-delay)
     still_missing = not (event.event_date and event.time and event.location)
     if still_missing:
         source_html = page_res.html or page_res.cleaned_html
         candidates = select_poster_candidates_from_html(source_html, event.url)
         if candidates:
-            posters = await download_posters_as_data_urls(candidates, referer=event.url)
+            posters = await download_posters_as_data_urls(
+                candidates, referer=event.url, robots_guard=robots_guard
+            )
             if posters:
                 poster_names = ", ".join(os.path.basename(urlparse(u).path) or u for u, _ in posters)
                 print(f"    -> Analizuję plakaty ({len(posters)}): {poster_names}")
@@ -978,28 +1092,25 @@ async def enrich_event_from_detail_page(
 
     return llm_calls, poster_used, True, had_transient_error
 
-MAX_LLM_HTML_CHARS = 45_000
 
-def trim_html_for_llm(cleaned_html: str, max_chars: int = MAX_LLM_HTML_CHARS) -> str:
-    """Usuwa ciężkie SVG/base64 i przycina zbyt długie strony archiwalne."""
-    no_svg = re.sub(r"<svg\b[^>]*>.*?</svg>", "", cleaned_html, flags=re.IGNORECASE | re.DOTALL)
-    no_b64 = re.sub(r"data:image/[^\"'\s)]+", "", no_svg, flags=re.IGNORECASE)
-    if len(no_b64) <= max_chars:
-        return no_b64
-    return no_b64[:max_chars]
 async def scrape_municipalities(urls: list[str]):
     conn = init_db(DB_PATH)
+    robots_guard = RobotsGuard(BOT_USER_AGENT)
+
+    # text_mode=True wyłącza pobieranie grafik/fontów w Chromium (oszczędza transfer serwerów gmin)
     browser_cfg = BrowserConfig(
         headless=True,
         verbose=False,
+        user_agent=BOT_USER_AGENT,
+        text_mode=True,
         extra_args=["--ignore-certificate-errors"],
     )
     list_strategy = build_list_strategy()
     detail_strategy = build_detail_strategy()
 
-    # Opóźnienie JS (delay_before_return_html) pozwala wyrenderować strony SPA (np. orzysz.pl)
     list_fetch_cfg = CrawlerRunConfig(
         cache_mode=CacheMode.BYPASS,
+        check_robots_txt=True,
         excluded_tags=["nav", "footer", "header", "aside"],
         word_count_threshold=10,
         delay_before_return_html=SPA_JS_DELAY_SECONDS,
@@ -1007,6 +1118,7 @@ async def scrape_municipalities(urls: list[str]):
     )
     detail_fetch_cfg = CrawlerRunConfig(
         cache_mode=CacheMode.BYPASS,
+        check_robots_txt=True,
         excluded_tags=["nav", "footer"],
         word_count_threshold=5,
         delay_before_return_html=1.0,
@@ -1021,12 +1133,15 @@ async def scrape_municipalities(urls: list[str]):
 
     stats = {
         "skipped": 0,
+        "robots_blocked": 0,
         "llm_calls": 0,
         "poster_reads": 0,
         "new_events": 0,
         "updated_events": 0,
         "rejected_events": 0,
     }
+
+    print(f"User-Agent: {BOT_USER_AGENT} (robots.txt + Crawl-delay + text_mode aktywne)")
 
     try:
         async with AsyncWebCrawler(config=browser_cfg) as crawler:
@@ -1041,21 +1156,38 @@ async def scrape_municipalities(urls: list[str]):
                     record_source_failure(conn, url)
                     continue
 
-                print(f"[{idx}/{len(urls)}] Sprawdzam: {url}")
+                allowed, crawl_delay = await robots_guard.can_fetch(url)
+                if not allowed:
+                    print(f"[{idx}/{len(urls)}] [ROBOTS.TXT] Dostęp zabroniony — oznaczam i pomijam: {url}")
+                    mark_source_robots_blocked(conn, url)
+                    stats["robots_blocked"] += 1
+                    continue
+
+                await robots_guard.wait_for_domain(url, crawl_delay)
+
+                delay_info = f" (Crawl-delay={crawl_delay:.0f}s)" if crawl_delay > 0 else ""
+                print(f"[{idx}/{len(urls)}] Sprawdzam: {url}{delay_info}")
 
                 page_res = await crawler.arun(url=url, config=list_fetch_cfg)
                 if not page_res.success or not page_res.cleaned_html:
                     err_text = page_res.error_message or "nieznany błąd"
-                    goto_line = next(
-                        (
-                            line.strip()
-                            for line in err_text.splitlines()
-                            if "Page.goto:" in line or "Blocked" in line
-                        ),
-                        err_text.splitlines()[0],
-                    )
-                    print(f"  [BŁĄD POBIERANIA] {goto_line[:180]}")
-                    record_source_failure(conn, url)
+                    if "robots.txt" in err_text.lower():
+                        print(f"  [ROBOTS.TXT] Zablokowane przez regułę Crawl4AI: {url}")
+                        mark_source_robots_blocked(conn, url)
+                        stats["robots_blocked"] += 1
+                    else:
+                        goto_line = next(
+                            (
+                                line.strip()
+                                for line in err_text.splitlines()
+                                if "Page.goto:" in line or "Blocked" in line
+                            ),
+                            err_text.splitlines()[0],
+                        )
+                        print(f"  [BŁĄD POBIERANIA] {goto_line[:180]}")
+                        record_source_failure(conn, url)
+                    if idx < len(urls):
+                        await asyncio.sleep(random.uniform(*DELAY_BETWEEN_UNCHANGED_PAGES))
                     continue
 
                 reset_source_failures(conn, url)
@@ -1065,16 +1197,17 @@ async def scrape_municipalities(urls: list[str]):
                     mark_page_checked(conn, url)
                     stats["skipped"] += 1
                     print("  [POMINIĘTO] Brak zmian na stronie (0 zapytań do LLM).")
+                    if idx < len(urls):
+                        await asyncio.sleep(random.uniform(*DELAY_BETWEEN_UNCHANGED_PAGES))
                     continue
 
                 print("  [ZMIANA] Wykryto nową treść — analizuję listę wydarzeń...")
                 raw_items = await extract_from_html_with_retry(
-                    crawler, trim_html_for_llm(page_res.cleaned_html), list_llm_cfg
+                    crawler, page_res.cleaned_html, list_llm_cfg
                 )
                 stats["llm_calls"] += 1
 
                 if raw_items is None:
-                    # Błąd LLM (np. 503): nie zapisujemy hasha ani nie dezaktywujemy źródła
                     continue
 
                 new_on_page = 0
@@ -1103,7 +1236,6 @@ async def scrape_municipalities(urls: list[str]):
 
                     event.url = sanitize_url(event.url, base_url=url)
 
-                    # Odrzuca archiwalne wpisy po roku w URL (np. /2024/06/...) bez wywoływania API
                     if has_past_year_in_url(event.url):
                         rejected_on_page += 1
                         print(f"  [POMINIĘTO ARCHIWUM URL] {event.title} ({event.url})")
@@ -1112,9 +1244,6 @@ async def scrape_municipalities(urls: list[str]):
                     event_clean = (event.url or "").split("#")[0].rstrip("/")
                     has_distinct_url = bool(event_clean) and event_clean != base_clean
 
-                    # Jeśli na liście pojawiła się data z przeszłości (często data publikacji):
-                    # - przy braku podstrony odrzucamy od razu,
-                    # - przy dostępnej podstronie zerujemy datę i pozwalamy podstronie/plakatowi ją zweryfikować.
                     if is_past_event(event.event_date):
                         if not has_distinct_url:
                             rejected_on_page += 1
@@ -1128,7 +1257,7 @@ async def scrape_municipalities(urls: list[str]):
                         updated_on_page += 1
                     parsed_events.append(event)
 
-                # PRZEBIEG 2: Weryfikacja podstron + wieloobrazkowy odczyt plakatów z fallbackiem
+                # PRZEBIEG 2: Weryfikacja podstron + odczyt plakatów
                 for event in parsed_events:
                     needs_details = not (event.event_date and event.time and event.location)
                     event_clean = (event.url or "").split("#")[0].rstrip("/")
@@ -1138,7 +1267,7 @@ async def scrape_municipalities(urls: list[str]):
                         await asyncio.sleep(random.uniform(*DELAY_AFTER_LLM_CALL))
                         calls_made, used_poster, keep_event, transient_err = (
                             await enrich_event_from_detail_page(
-                                crawler, event, detail_fetch_cfg, detail_llm_cfg
+                                crawler, event, detail_fetch_cfg, detail_llm_cfg, robots_guard
                             )
                         )
                         stats["llm_calls"] += calls_made
@@ -1182,6 +1311,7 @@ async def scrape_municipalities(urls: list[str]):
         conn.close()
         print(
             f"\nPodsumowanie: pominięte={stats['skipped']}, "
+            f"robots.txt={stats['robots_blocked']}, "
             f"zapytania LLM={stats['llm_calls']} (w tym plakaty={stats['poster_reads']}), "
             f"nowe={stats['new_events']}, zaktualizowane={stats['updated_events']}, "
             f"odfiltrowane={stats['rejected_events']}."
