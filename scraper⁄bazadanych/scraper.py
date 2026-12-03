@@ -12,7 +12,7 @@ import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from typing import Literal, Optional
+from typing import Literal, Optional, get_args
 from urllib.parse import urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 
@@ -21,7 +21,7 @@ import litellm
 from bs4 import BeautifulSoup
 from crawl4ai import AsyncWebCrawler, BrowserConfig, CacheMode, CrawlerRunConfig
 from litellm import acompletion
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 litellm.suppress_debug_info = True
 litellm.drop_params = True
@@ -38,7 +38,7 @@ DB_PATH = os.path.join(BASE_DIR, "wydarzenia.db")
 OUTPUT_JSON = os.path.join(BASE_DIR, "wydarzenia_sportowe.json")
 
 CONTACT_EMAIL = os.getenv("CONTACT_EMAIL", "kontakt-nie-ustawiono@example.com")
-BOT_USER_AGENT = f"GminySportEventsAggregator/2.0 (+mailto:{CONTACT_EMAIL})"
+BOT_USER_AGENT = f"GminySportEventsAggregator/2.1 (+mailto:{CONTACT_EMAIL})"
 
 # Modele z automatycznym fallbackiem (tekst i plakaty)
 TEXT_MODELS = [
@@ -51,10 +51,10 @@ POSTER_MODELS = [
 ]
 
 # Parametry oszczędzania tokenów i etykiety sieciowej
-BATCH_LIMIT = 30                         # Dzięki batchingowi i pre-filtrowi bezpiecznie 30 stron / cykl
+BATCH_LIMIT = 30                         # Ile źródeł z tabeli 'sources' sprawdzić w jednym uruchomieniu
 BATCH_SITES_PER_LLM_CALL = 6             # Ile gmin z kandydatami pakować w 1 zapytanie Gemini
 MAX_CANDIDATES_PER_SITE = 25             # Limit linii kandydatów z jednej strony
-MAX_DETAIL_TEXT_CHARS = 5_000            # Limit czystego tekstu (bez tagów HTML!) dla podstrony
+MAX_DETAIL_TEXT_CHARS = 5_000            # Limit czystego tekstu (bez tagów HTML) dla podstrony
 SHORT_ARTICLE_POSTER_THRESHOLD = 280     # Poniżej 280 zn. + plakat => pomijamy tekstowy Krok 2A
 
 DELAY_AFTER_LLM_CALL = (5.0, 7.5)
@@ -114,6 +114,72 @@ JS_SHELL_MARKERS = (
 )
 
 DEDICATED_CALENDAR_PATH_HINTS = ("kalendarz", "calendar", "events", "imprez", "wydarzeni", "zapowiedzi")
+
+
+# --- SŁOWNIK I NORMALIZACJA DYSCYPLIN ---
+DisciplineType = Literal[
+    "bieganie",
+    "nordic walking",
+    "piłka nożna",
+    "siatkówka",
+    "koszykówka",
+    "piłka ręczna",
+    "kolarstwo",
+    "pływanie",
+    "sporty wodne",
+    "tenis stołowy",
+    "tenis i badminton",
+    "sporty walki",
+    "sporty zimowe",
+    "fitness i taniec",
+    "szachy",
+    "strzelectwo",
+    "wędkarstwo",
+    "inne",
+]
+
+ALLOWED_DISCIPLINES = get_args(DisciplineType)
+_PL_TRANS = str.maketrans("ąćęłńóśźż", "acelnoszz")
+
+# Kolejność od najbardziej szczegółowych do ogólnych
+DISCIPLINE_RULES: list[tuple[str, tuple[str, ...]]] = [
+    ("sporty zimowe", ("narciar", "biegowk", "lyzw", "hokej", "morsow", "morsy", "snowboard", "lodowisk")),
+    ("nordic walking", ("nordic", "z kijkami")),
+    ("bieganie", ("marszobieg", "maraton", "polmaraton", "bieg", "cross", "sztafet", "triathlon", "duathlon", "trail", "parkrun")),
+    ("piłka ręczna", ("reczn", "szczypiorn")),
+    ("siatkówka", ("siatk", "volleyball")),
+    ("koszykówka", ("koszyk", "basket", "3x3")),
+    ("piłka nożna", ("pilk", "nozn", "futsal", "halowk", "football", "orlik")),
+    ("kolarstwo", ("kolar", "rower", "mtb", "gravel", "szosow")),
+    ("pływanie", ("plywa", "basen", "aquathlon")),
+    ("sporty wodne", ("kajak", "splyw", "zeglar", "regat", "wioslar", "sup", "motorowod")),
+    ("tenis stołowy", ("tenis stolow", "stolow", "ping-pong", "ping pong", "pingpong")),
+    ("tenis i badminton", ("tenis", "badminton", "squash", "padel")),
+    ("sporty walki", ("boks", "judo", "karate", "zapas", "taekwondo", "mma", "kickbox", "aikido", "szermierk", "walki")),
+    ("fitness i taniec", ("taniec", "taneczn", "zumba", "joga", "yoga", "pilates", "fitness", "aerobik")),
+    ("szachy", ("szach", "warcab", "brydz")),
+    ("strzelectwo", ("strzel", "lucznic")),
+    ("wędkarstwo", ("wedkar", "spinning", "splawik")),
+]
+
+
+def normalize_discipline(raw: Optional[str]) -> str:
+    """Mapuje dowolny wariant nazwy dyscypliny na kanoniczną wartość z ALLOWED_DISCIPLINES."""
+    if not raw or not isinstance(raw, str):
+        return "inne"
+    norm = re.sub(r"\s+", " ", raw.strip().lower()).translate(_PL_TRANS)
+    if not norm:
+        return "inne"
+
+    for canonical in ALLOWED_DISCIPLINES:
+        if norm == canonical.translate(_PL_TRANS):
+            return canonical
+
+    for canonical, stems in DISCIPLINE_RULES:
+        if any(stem in norm for stem in stems):
+            return canonical
+
+    return "inne"
 
 
 class DailyQuotaExhaustedError(Exception):
@@ -215,7 +281,7 @@ class RobotsGuard:
         self._last_hit_by_origin[origin] = time.monotonic()
 
 
-# --- MODELE DANYCH (PYDANTIC) ---
+# --- MODELE DANYCH (PYDANTIC Z NORMALIZACJĄ DYSCYPLIN) ---
 class SportEvent(BaseModel):
     site_id: Optional[str] = None
     title: str = Field(...)
@@ -228,7 +294,7 @@ class SportEvent(BaseModel):
     event_date: Optional[str] = None
     time: Optional[str] = None
     location: Optional[str] = None
-    discipline: Optional[str] = "inne"
+    discipline: DisciplineType = "inne"
     url: Optional[str] = None
     summary: Optional[str] = ""
 
@@ -246,6 +312,19 @@ class SportEvent(BaseModel):
         if "inwestycj" in norm or "remont" in norm or "modernizacj" in norm:
             return "inwestycja_remont"
         return "komunikat_inne"
+
+    @field_validator("discipline", mode="before")
+    @classmethod
+    def _clean_discipline(cls, value):
+        return normalize_discipline(value)
+
+    @model_validator(mode="after")
+    def _infer_discipline_from_title(self):
+        if self.discipline == "inne":
+            inferred = normalize_discipline(self.title)
+            if inferred != "inne":
+                self.discipline = inferred
+        return self
 
 
 class EventDetails(BaseModel):
@@ -316,7 +395,7 @@ def _base_domain(url: str) -> str:
     return host[4:] if host.startswith("www.") else host
 
 
-# --- BAZA DANYCH (SQLite + ETag / Last-Modified) ---
+# --- BAZA DANYCH (SQLite + ETag / Last-Modified + indeks dyscyplin) ---
 def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
@@ -344,9 +423,10 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
             first_seen TEXT NOT NULL,
             last_seen TEXT NOT NULL
         );
+
+        CREATE INDEX IF NOT EXISTS idx_events_discipline ON events(discipline);
         """
     )
-    # Bezpieczna migracja starszej tabeli 'pages' o kolumny warunkowego HTTP (304)
     for col in ("etag", "last_modified"):
         try:
             conn.execute(f"ALTER TABLE pages ADD COLUMN {col} TEXT")
@@ -492,7 +572,9 @@ def upsert_event(conn: sqlite3.Connection, event: SportEvent, source_page: str) 
     event_key = make_event_key(event, source_page)
     exists = conn.execute("SELECT 1 FROM events WHERE event_key = ?", (event_key,)).fetchone()
 
-    discipline = (event.discipline or "inne").strip() or "inne"
+    discipline = normalize_discipline(event.discipline)
+    if discipline == "inne":
+        discipline = normalize_discipline(event.title)
     summary = (event.summary or "").strip()
 
     conn.execute(
@@ -556,7 +638,7 @@ def export_db_to_json(conn: sqlite3.Connection, output_file: str = OUTPUT_JSON) 
     return len(data)
 
 
-# --- METODA 1 & 2: KOMPAKTOWA EKSTRAKCJA KANDYDATÓW + LOKALNY PRE-FILTR ---
+# --- KOMPAKTOWA EKSTRAKCJA KANDYDATÓW + LOKALNY PRE-FILTR ---
 def _strip_html_tags(raw: str) -> str:
     if not raw:
         return ""
@@ -565,7 +647,6 @@ def _strip_html_tags(raw: str) -> str:
 
 
 def extract_clean_article_text(html_content: str, max_chars: int = MAX_DETAIL_TEXT_CHARS) -> str:
-    """Wyciąga sam czysty tekst głównej treści artykułu (4-5x mniej tokenów niż HTML)."""
     soup = BeautifulSoup(html_content, "html.parser")
     for tag in soup.select("header, footer, nav, aside, script, style, noscript, .sidebar, .menu, .cookie, #cookie"):
         tag.decompose()
@@ -587,11 +668,6 @@ def extract_sport_candidates_compact(
     base_url: str,
     max_items: int = MAX_CANDIDATES_PER_SITE,
 ) -> list[str]:
-    """
-    Zamiast wysyłać pełny HTML do Gemini, wyciąga wyłącznie kompaktowe linie:
-      - Tytuł / krótki kontekst | URL
-    Obsługuje zarówno listy linków (aktualności), jak i tekstowe kalendarze bez podstron.
-    """
     soup = BeautifulSoup(html_content, "html.parser")
     for tag in soup.select("header, footer, nav, aside, script, style, noscript, .menu, .sidebar, .cookie, #cookie"):
         tag.decompose()
@@ -637,7 +713,6 @@ def extract_sport_candidates_compact(
         seen_urls.add(href)
         seen_titles.add(norm_title)
 
-        # Dodaj krótki fragment kontekstu, jeśli zawiera datę lub szczegóły spoza tytułu
         extra = ""
         if parent_text and len(parent_text) > len(title) + 10:
             cleaned_extra = parent_text.replace(title, "").strip(" -|:•")[:110]
@@ -648,7 +723,7 @@ def extract_sport_candidates_compact(
         if len(lines) >= max_items:
             return lines
 
-    # 2. Kandydaci z tekstowych kalendarzy (wiersze tabeli / listy bez osobnych linków)
+    # 2. Kandydaci z tekstowych kalendarzy (wiersze bez osobnych linków)
     for block in container.find_all(["tr", "li", "article", "p"]):
         if block.find("a", href=True):
             continue
@@ -672,7 +747,6 @@ def _filter_structured_feed_items(
     items: list[tuple[str, str, str, str]],
     max_items: int = MAX_CANDIDATES_PER_SITE,
 ) -> tuple[list[str], str]:
-    """Filtruje wpisy z WordPress API lub RSS (title, link, pub_date, excerpt)."""
     current_year = date.today().year
     hash_parts: list[str] = []
     candidates: list[str] = []
@@ -702,7 +776,7 @@ def _filter_structured_feed_items(
     return candidates, compute_content_hash("\n".join(hash_parts))
 
 
-# --- METODA 6: HYBRYDOWE POBIERANIE (HTTPX + 304 + WP API/RSS -> LENIWY CHROMIUM) ---
+# --- HYBRYDOWE POBIERANIE (HTTPX + 304 + WP API/RSS -> LENIWY CHROMIUM) ---
 def _looks_like_js_shell(html_content: str) -> bool:
     if len(html_content) < 600:
         return True
@@ -722,18 +796,13 @@ async def _try_wp_or_rss_from_html(
     page_url: str,
     html_content: str,
 ) -> Optional[FetchResult]:
-    """
-    Jeśli strona główna/aktualności ogłasza w <head> WordPress REST API lub RSS,
-    pobiera czyste wpisy JSON/XML bez parsowania całego szablonu HTML.
-    """
     path_lower = urlparse(page_url).path.lower()
-    # Nie nadpisuj dedykowanych kalendarzy (często używają wtyczek niewidocznych w zwykłych postach WP)
     if any(hint in path_lower for hint in DEDICATED_CALENDAR_PATH_HINTS):
         return None
 
     soup = BeautifulSoup(html_content, "html.parser")
 
-    # 1. WordPress REST API (<link rel="https://api.w.org/" href="https://gmina.pl/wp-json/">)
+    # 1. WordPress REST API
     wp_link = soup.find("link", rel=lambda r: r and "https://api.w.org/" in (r if isinstance(r, list) else [r]))
     if wp_link and wp_link.get("href"):
         api_root = sanitize_url(wp_link["href"], base_url=page_url)
@@ -766,7 +835,7 @@ async def _try_wp_or_rss_from_html(
                 except Exception:
                     pass
 
-    # 2. Kanał RSS (<link rel="alternate" type="application/rss+xml" href="...">)
+    # 2. Kanał RSS / Atom
     rss_link = soup.find("link", attrs={"type": re.compile(r"application/(rss|atom)\+xml", re.I)})
     if rss_link and rss_link.get("href"):
         feed_url = sanitize_url(rss_link["href"], base_url=page_url)
@@ -809,11 +878,6 @@ async def fetch_page_hybrid(
     saved_state: Optional[sqlite3.Row] = None,
     allow_wp_rss: bool = False,
 ) -> FetchResult:
-    """
-    1) Sprawdza robots.txt i Crawl-delay,
-    2) Próbuje lekkiego httpx (z nagłówkami 304 Not Modified oraz opcjonalnym WP API / RSS),
-    3) Uruchamia Chromium (Crawl4AI) wyłącznie dla stron JS/SPA lub blokujących httpx.
-    """
     allowed, crawl_delay = await robots_guard.can_fetch(http_client, url)
     if not allowed:
         return FetchResult(status="robots_blocked")
@@ -887,7 +951,7 @@ async def fetch_page_hybrid(
     )
 
 
-# --- HELPERY LLM (METODA 5: BEZPOŚREDNIE ACOMPLETION + ZLICZANIE TOKENÓW) ---
+# --- HELPERY LLM (BEZPOŚREDNIE ACOMPLETION + ZLICZANIE TOKENÓW) ---
 def _get_api_key() -> str:
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
@@ -958,10 +1022,6 @@ async def _call_gemini_json_with_fallback(
     tag: str,
     raise_on_all_daily_exhausted: bool = False,
 ) -> tuple[Optional[dict], bool, str]:
-    """
-    Bezpośrednie wywołanie litellm.acompletion() (bez narzutu Crawl4AI i bez ukrytych powtórek).
-    Zwraca: (parsed_json_dict | None, had_transient_error, used_model_name).
-    """
     api_key = _get_api_key()
     transient_error = False
     daily_exhausted_count = 0
@@ -1031,13 +1091,15 @@ async def _call_gemini_json_with_fallback(
     return None, transient_error, models[-1]
 
 
-# --- METODA 3: BATCHOWA EKSTRAKCJA LISTY WYDARZEŃ (DO 6 GMIN W 1 ZAPYTANIU) ---
+# --- BATCHOWA EKSTRAKCJA LISTY WYDARZEŃ (DO 6 GMIN W 1 ZAPYTANIU) ---
 async def extract_batch_events(
     batch_items: list[dict],
     stats: dict,
 ) -> Optional[list[dict]]:
     today = date.today().isoformat()
+    allowed_str = ", ".join(ALLOWED_DISCIPLINES)
     blocks: list[str] = []
+
     for idx, entry in enumerate(batch_items, start=1):
         site_id = f"S{idx}"
         entry["site_id"] = site_id
@@ -1052,7 +1114,8 @@ async def extract_batch_events(
         f"Zwróć JSON: {{\"events\": [{{\"site_id\": \"S1\", \"title\": \"...\", "
         f"\"article_type\": \"zapowiedz_wydarzenia\", \"event_date\": \"YYYY-MM-DD lub null\", "
         f"\"time\": \"HH:MM lub null\", \"location\": \"... lub null\", "
-        f"\"discipline\": \"...\", \"url\": \"czysty URL z linii\", \"summary\": \"1 zdanie\"}}]}}.\n"
+        f"\"discipline\": \"WYŁĄCZNIE jedna wartość z: {allowed_str}\", "
+        f"\"url\": \"czysty URL z linii\", \"summary\": \"1 zdanie\"}}]}}.\n"
         f"Nie wpisuj daty publikacji jako event_date. Brak wydarzeń => {{\"events\": []}}.\n\n"
         f"{payload_text}"
     )
@@ -1295,6 +1358,10 @@ def _merge_details(event: SportEvent, details: EventDetails) -> None:
         event.location = details.location
     if details.summary and len(details.summary.strip()) > len((event.summary or "").strip()):
         event.summary = details.summary.strip()
+    if event.discipline == "inne":
+        inferred = normalize_discipline(f"{details.summary or ''} {details.poster_raw_text or ''}")
+        if inferred != "inne":
+            event.discipline = inferred
 
 
 async def enrich_event_from_detail_page(
@@ -1305,10 +1372,6 @@ async def enrich_event_from_detail_page(
     robots_guard: RobotsGuard,
     stats: dict,
 ) -> tuple[bool, bool, bool]:
-    """
-    Zwraca: (czy_zmodyfikowano_lub_wywołano_LLM, czy_zachować_wydarzenie, czy_błąd_przejściowy).
-    Metoda 4: jeśli artykuł jest krótki (<280 zn.) i ma plakat, pomija tekstowy Krok 2A.
-    """
     if not event.url:
         return False, True, False
 
@@ -1338,7 +1401,6 @@ async def enrich_event_from_detail_page(
     had_transient_error = False
     did_llm = False
 
-    # METODA 4: Krótki wpis odsyłający do plakatu -> pomijamy Krok 2A (oszczędność 50% zapytań)
     skip_text_step = len(article_text) < SHORT_ARTICLE_POSTER_THRESHOLD and bool(candidates)
     if skip_text_step:
         stats["skipped_text_step"] += 1
@@ -1358,7 +1420,6 @@ async def enrich_event_from_detail_page(
             print(f"    [ODFILTROWANO] Wydarzenie już się odbyło ({event.event_date}).")
             return True, False, False
 
-    # KROK 2B: OCR plakatów (gdy nadal brakuje daty/godziny/miejsca)
     still_missing = not (event.event_date and event.time and event.location)
     if still_missing and candidates:
         posters = await download_posters_as_data_urls(
@@ -1463,7 +1524,6 @@ async def flush_batch(
 
         events_per_site[source_url].append(event)
 
-    # Zapis + wzbogacanie podstron dla każdej gminy w paczce
     for entry in batch_items:
         source_url = entry["url"]
         site_events = events_per_site[source_url]
@@ -1564,7 +1624,7 @@ async def scrape_municipalities(urls: list[str]):
     print(f"User-Agent: {BOT_USER_AGENT}")
     print(
         f"Tryb oszczędny aktywny: pre-filtr + batching ({BATCH_SITES_PER_LLM_CALL} stron/call) "
-        f"+ httpx/304/WP-RSS + leniwy Chromium (text_mode) + robots.txt"
+        f"+ httpx/304/WP-RSS + leniwy Chromium (text_mode) + robots.txt + normalizacja dyscyplin"
     )
 
     pending_batch: list[dict] = []
@@ -1627,7 +1687,6 @@ async def scrape_municipalities(urls: list[str]):
                         await asyncio.sleep(random.uniform(*DELAY_BETWEEN_FAST_PAGES))
                     continue
 
-                # Wyciąganie kompaktowych kandydatów + lokalny pre-filtr sportowy
                 if fetch_res.status == "ok_candidates":
                     candidates = fetch_res.candidates
                 else:
