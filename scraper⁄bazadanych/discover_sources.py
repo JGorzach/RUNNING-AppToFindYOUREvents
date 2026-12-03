@@ -1,39 +1,39 @@
 import asyncio
 import os
+import random
 import re
 import socket
 import sqlite3
 from datetime import datetime
 from typing import Optional
 from urllib.parse import urljoin, urlparse
+from urllib.robotparser import RobotFileParser
 
 import httpx
 from bs4 import BeautifulSoup
+
+# Wczytywanie CONTACT_EMAIL z pliku .env (jeśli zainstalowano python-dotenv)
 try:
     from dotenv import load_dotenv
     load_dotenv()
 except ImportError:
     pass
+
 # --- ŚCIEŻKI I KONFIGURACJA ---
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "wydarzenia.db")
 PREVIEW_TXT = os.path.join(BASE_DIR, "zrodla_podglad.txt")
-MANUAL_SEEDS_TXT = os.path.join(BASE_DIR, "moje_zrodla.txt")  # Opcjonalny plik z własnymi domenami
+MANUAL_SEEDS_TXT = os.path.join(BASE_DIR, "moje_zrodla.txt")  # Opcjonalna własna lista URL (1 na linię)
 
-# Region: woj. warmińsko-mazurskie (Q54184 / PL-28).
-# Ustaw None w obu polach, aby przeszukać całą Polskę.
+# Region: woj. warmińsko-mazurskie (Q54184 / PL-28). Ustaw None w obu polach dla całej Polski.
 VOIVODESHIP_QID = "Q54184"
 VOIVODESHIP_ISO = "PL-28"
 
-# Dozwolone końcówki domen (odcina przejęte domeny spamowe typu .cheap, .com, .xyz)
 ALLOWED_TLDS = (".pl", ".eu")
 
-# Osobne User-Agent: opisowy z kontaktem dla Wikidanych/Overpass oraz przeglądarkowy dla stron gmin
-API_USER_AGENT = "GminySportEventsFinder/1.2 (mailto:{CONTACT_EMAIL})"
-BROWSER_USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
+# Identyczny User-Agent jak w scraper.py (spójne reguły robots.txt i kontakt z .env)
+CONTACT_EMAIL = os.getenv("CONTACT_EMAIL", "kontakt-nie-ustawiono@example.com")
+USER_AGENT = f"GminySportEventsAggregator/2.1 (+mailto:{CONTACT_EMAIL})"
 
 OVERPASS_ENDPOINTS = [
     "https://overpass-api.de/api/interpreter",
@@ -43,18 +43,20 @@ OVERPASS_ENDPOINTS = [
     "https://overpass.private.coffee/api/interpreter",
 ]
 
-MAX_CONCURRENCY = 10
+MAX_CONCURRENCY = 6
 REQUEST_TIMEOUT = 12.0
+POLITE_DELAY_RANGE = (0.8, 1.6)
+MAX_CRAWL_DELAY = 15.0
 
 IGNORED_DOMAINS = (
     "facebook.com", "fb.com", "instagram.com", "youtube.com", "youtu.be",
     "tiktok.com", "twitter.com", "x.com", "wikipedia.org", "booking.com",
-    "google.com", "goo.gl", "bip.", "gov.pl", "zdrofit.pl", "cityfit.pl",
+    "google.com", "goo.gl", "bip.", "bip-", "gov.pl", "zdrofit.pl", "cityfit.pl",
     "aftermarket.pl", "premium.pl", "sedo.com", "nazwa.pl", "home.pl",
 )
 IGNORED_EXTENSIONS = (
     ".pdf", ".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg",
-    ".doc", ".docx", ".xls", ".xlsx", ".zip", ".rar", ".mp4",
+    ".doc", ".docx", ".xls", ".xlsx", ".zip", ".rar", ".mp4", ".xml",
 )
 PARKED_PAGE_MARKERS = (
     "domena na sprzedaż", "domain for sale", "buy this domain",
@@ -62,6 +64,65 @@ PARKED_PAGE_MARKERS = (
     "aftermarket.pl", "sedoparking", "casino", "gambling",
 )
 LINKED_UNIT_KEYWORDS = ("osir", "mosir", "csir", "gosir", "gok", "mgok", "mok", "ckis", "gokis")
+
+
+# --- OBSŁUGA ROBOTS.TXT (Z CACHE NA DOMENĘ I CRAWL-DELAY) ---
+class RobotsCache:
+    def __init__(self, user_agent: str):
+        self.user_agent = user_agent
+        # origin -> (RobotFileParser | None, crawl_delay, is_restricted_error)
+        self._cache: dict[str, tuple[Optional[RobotFileParser], float, bool]] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    def _origin(self, url: str) -> str:
+        parsed = urlparse(url)
+        return f"{parsed.scheme}://{parsed.netloc}".lower()
+
+    async def _load_origin(
+        self, client: httpx.AsyncClient, origin: str
+    ) -> tuple[Optional[RobotFileParser], float, bool]:
+        if origin in self._cache:
+            return self._cache[origin]
+
+        lock = self._locks.setdefault(origin, asyncio.Lock())
+        async with lock:
+            if origin in self._cache:
+                return self._cache[origin]
+
+            robots_url = f"{origin}/robots.txt"
+            try:
+                resp = await client.get(robots_url, follow_redirects=True, timeout=8.0)
+                if resp.status_code == 200:
+                    rp = RobotFileParser()
+                    rp.set_url(robots_url)
+                    rp.parse(resp.text.splitlines())
+                    raw_delay = rp.crawl_delay(self.user_agent)
+                    if raw_delay is None:
+                        raw_delay = rp.crawl_delay("*")
+                    delay = min(float(raw_delay), MAX_CRAWL_DELAY) if raw_delay else 0.0
+                    entry = (rp, delay, False)
+                elif resp.status_code in (401, 403) or resp.status_code >= 500:
+                    entry = (None, 0.0, True)
+                else:
+                    # Brak pliku robots.txt (np. 404) oznacza domyślne zezwolenie
+                    entry = (None, 0.0, False)
+            except httpx.HTTPError:
+                entry = (None, 0.0, False)
+
+            self._cache[origin] = entry
+            return entry
+
+    async def check(
+        self, client: httpx.AsyncClient, url: str
+    ) -> tuple[bool, float, Optional[RobotFileParser]]:
+        """Zwraca (czy_dozwolone, crawl_delay_s, obiekt_RobotFileParser)."""
+        origin = self._origin(url)
+        rp, delay, restricted = await self._load_origin(client, origin)
+        if restricted:
+            return False, 0.0, None
+        if rp is None:
+            return True, delay, None
+        return rp.can_fetch(self.user_agent, url), delay, rp
 
 
 # --- BAZA DANYCH (SQLite) ---
@@ -102,7 +163,7 @@ def save_source(
         ON CONFLICT(url) DO UPDATE SET
             homepage_url = excluded.homepage_url,
             name = COALESCE(NULLIF(excluded.name, ''), sources.name),
-            status = 'active',
+            status = CASE WHEN sources.status = 'robots_blocked' THEN 'robots_blocked' ELSE 'active' END,
             fail_count = 0,
             last_verified = excluded.last_verified
         """,
@@ -122,8 +183,8 @@ def export_sources_preview(conn: sqlite3.Connection, path: str = PREVIEW_TXT) ->
 
 
 # --- SANITYZACJA I WALIDACJA DOMEN ---
-def sanitize_seed_url(raw: Optional[str]) -> Optional[str]:
-    """Czyści URL, usuwa linki spoza .pl/.eu oraz ignorowane serwisy (BIP, social media)."""
+def sanitize_seed_url(raw: Optional[str], keep_path: bool = False) -> Optional[str]:
+    """Czyści URL, wymusza .pl/.eu i (domyślnie) sprowadza seedy do strony głównej."""
     if not raw or not isinstance(raw, str):
         return None
 
@@ -151,7 +212,13 @@ def sanitize_seed_url(raw: Optional[str]) -> Optional[str]:
     if any(bad in host for bad in IGNORED_DOMAINS):
         return None
 
-    clean_path = parsed.path.rstrip("/")
+    if keep_path:
+        clean_path = parsed.path.rstrip("/")
+        return (
+            f"{parsed.scheme}://{parsed.netloc}{clean_path}"
+            if clean_path
+            else f"{parsed.scheme}://{parsed.netloc}"
+        )
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
@@ -172,7 +239,6 @@ def is_dns_resolvable(url: str) -> bool:
 
 
 def is_parked_or_spam_page(soup: BeautifulSoup, html_text: str) -> bool:
-    """Wykrywa puste strony, parkingi domen i przejęte serwisy spamowe."""
     if len(html_text.strip()) < 400:
         return True
     title_text = (soup.title.string or "").lower() if soup.title and soup.title.string else ""
@@ -180,7 +246,7 @@ def is_parked_or_spam_page(soup: BeautifulSoup, html_text: str) -> bool:
     return any(marker in sample for marker in PARKED_PAGE_MARKERS)
 
 
-# --- ŹRÓDŁO 1: WIKIDATA (SZYBKIE ZAPYTANIE BEZ REKURENCJI) ---
+# --- ŹRÓDŁO 1: WIKIDATA (SPARQL BEZ REKURENCJI) ---
 async def fetch_gminy_from_wikidata(client: httpx.AsyncClient) -> list[dict]:
     if VOIVODESHIP_QID:
         region_block = f"""
@@ -214,7 +280,7 @@ async def fetch_gminy_from_wikidata(client: httpx.AsyncClient) -> list[dict]:
                 data={"query": sparql},
                 headers={
                     "Accept": "application/sparql-results+json",
-                    "User-Agent": API_USER_AGENT,
+                    "User-Agent": USER_AGENT,
                 },
                 timeout=35.0,
             )
@@ -239,7 +305,7 @@ async def fetch_gminy_from_wikidata(client: httpx.AsyncClient) -> list[dict]:
 
     seeds = []
     for row in bindings:
-        url = sanitize_seed_url(row.get("website", {}).get("value"))
+        url = sanitize_seed_url(row.get("website", {}).get("value"), keep_path=False)
         name = row.get("itemLabel", {}).get("value", "").strip()
         if url:
             seeds.append({"url": url, "name": name, "source_type": "gmina", "origin": "wikidata"})
@@ -277,7 +343,7 @@ async def fetch_units_from_osm(client: httpx.AsyncClient) -> list[dict]:
             resp = await client.post(
                 endpoint,
                 data={"data": query},
-                headers={"User-Agent": API_USER_AGENT},
+                headers={"User-Agent": USER_AGENT},
                 timeout=35.0,
             )
             if resp.status_code == 200:
@@ -297,7 +363,7 @@ async def fetch_units_from_osm(client: httpx.AsyncClient) -> list[dict]:
     for el in elements:
         tags = el.get("tags", {})
         raw_url = tags.get("website") or tags.get("contact:website")
-        url = sanitize_seed_url(raw_url)
+        url = sanitize_seed_url(raw_url, keep_path=False)
         if not url:
             continue
 
@@ -323,7 +389,7 @@ def load_manual_seeds(path: str = MANUAL_SEEDS_TXT) -> list[dict]:
     seeds = []
     with open(path, "r", encoding="utf-8") as f:
         for line in f:
-            url = sanitize_seed_url(line)
+            url = sanitize_seed_url(line, keep_path=True)
             if url:
                 seeds.append({
                     "url": url,
@@ -336,9 +402,13 @@ def load_manual_seeds(path: str = MANUAL_SEEDS_TXT) -> list[dict]:
     return seeds
 
 
-# --- ETAP 3: ŁOWCA ZAKŁADEK AKTUALNOŚCI / KALENDARZY (BEZ POJEDYNCZYCH ARTYKUŁÓW) ---
-def find_best_events_subpage(soup: BeautifulSoup, homepage_url: str) -> str:
-    """Wybiera najlepszą podstronę z listą aktualności lub kalendarzem, odrzucając pojedyncze wpisy."""
+# --- ETAP 3: ŁOWCA ZAKŁADEK Z RESPEKTOWANIEM ROBOTS.TXT ---
+def find_best_events_subpage(
+    soup: BeautifulSoup,
+    homepage_url: str,
+    rp: Optional[RobotFileParser] = None,
+) -> str:
+    """Wybiera najlepszą dozwoloną przez robots.txt zakładkę z listą aktualności lub kalendarzem."""
     home_domain = _base_domain(homepage_url)
     best_url = homepage_url
     best_score = 0
@@ -353,32 +423,33 @@ def find_best_events_subpage(soup: BeautifulSoup, homepage_url: str) -> str:
         if parsed.scheme not in ("http", "https") or _base_domain(full_url) != home_domain:
             continue
 
+        if rp is not None and not rp.can_fetch(USER_AGENT, full_url):
+            continue
+
         path_lower = parsed.path.lower()
-        # Odrzucamy załączniki oraz pojedyncze strony artykułów kończące się na .html/.htm
         if path_lower.endswith(IGNORED_EXTENSIONS) or path_lower.endswith((".html", ".htm")):
             continue
 
-        # Odrzucamy pojedyncze pliki .php (np. polozenie.php), chyba że to lista (index.php / aktualnosci.php)
         if path_lower.endswith(".php") and not any(
             k in path_lower for k in ("index.php", "aktualn", "wydarz", "kalendarz", "news")
         ):
             continue
 
-        # Odrzucamy linki z długim ID artykułu (np. /6385-puchar-..., /artykuly/465/...)
         if re.search(r"(/|-)\d{3,}", path_lower):
             continue
 
-        # Pomijamy techniczny prefiks 'index.php' przy liczeniu głębokości ścieżki
         raw_segments = [seg for seg in parsed.path.split("/") if seg]
         segments = [seg for seg in raw_segments if seg.lower() != "index.php"]
         if not segments or len(segments) > 2:
             continue
-        # Jeśli 1. segment to nazwa działu, a 2. ma myślnik (np. /news/kajakiem-przez-mazury), to pojedynczy wpis
-        if len(segments) == 2 and segments[0].lower() in ("news", "aktualnosci", "wydarzenia", "artykuly") and "-" in \
-                segments[1]:
+
+        if (
+            len(segments) == 2
+            and segments[0].lower() in ("news", "aktualnosci", "wydarzenia", "artykuly")
+            and "-" in segments[1]
+        ):
             continue
 
-        # Długi slug z 3+ myślnikami (np. /800-lecie-lubawy-kalendarz-imprez) to prawie zawsze pojedynczy wpis
         if any(seg.count("-") >= 3 for seg in segments):
             continue
 
@@ -390,7 +461,6 @@ def find_best_events_subpage(soup: BeautifulSoup, homepage_url: str) -> str:
             score += 14
         if any(k in combined for k in ("aktualnosci", "aktualności", "wiadomosci", "wiadomości", "news")):
             score += 10
-        # Bonus za "sport" wyłącznie w połączeniu z aktualnościami/wydarzeniami (nie dla statycznego wykazu obiektów)
         if any(k in combined for k in ("sport", "rekreacj")) and any(
             k in combined for k in ("aktualn", "wydarz", "kalendarz", "news", "imprez")
         ):
@@ -402,13 +472,16 @@ def find_best_events_subpage(soup: BeautifulSoup, homepage_url: str) -> str:
                 "bip", "przetarg", "rodo", "kontakt", "polityk", "archiwum",
                 "sesj", "uchwal", "galeria", "obiekty", "polozenie", "położenie",
                 "dla-mediow", "dla mediów", "statut", "rada", "solectw", "sołectw",
-                "cennik", "regulamin", "dokumenty", "oferty", "praca","osp", "straz", "straż", "edukacj", "szkol", "szkoł",
-"filmy", "o-nas", "dla-turysty", "turyst", "biznes",
+                "cennik", "regulamin", "dokumenty", "oferty", "praca",
+                "osp", "straz", "straż", "edukacj", "szkol", "szkoł",
+                "filmy", "o-nas", "o-gminie", "dla-turysty", "turyst", "biznes",
+                "atrakcje", "rozklad", "rozkład", "czyste-powietrze", "xml",
             )
         ):
             score -= 25
 
-        if len(segments) == 1:
+        # Bonus za krótką ścieżkę TYLKO gdy link trafił w pozytywne słowo kluczowe
+        if score > 0 and len(segments) == 1:
             score += 3
         if parsed.query:
             score -= 3
@@ -429,7 +502,7 @@ def discover_linked_units(soup: BeautifulSoup, homepage_url: str) -> list[dict]:
         href = a["href"].strip()
         if not href.startswith(("http://", "https://")):
             continue
-        clean = sanitize_seed_url(href)
+        clean = sanitize_seed_url(href, keep_path=False)
         if not clean or _base_domain(clean) == home_domain:
             continue
 
@@ -449,38 +522,53 @@ def discover_linked_units(soup: BeautifulSoup, homepage_url: str) -> list[dict]:
 async def inspect_seed(
     client: httpx.AsyncClient,
     sem: asyncio.Semaphore,
+    robots: RobotsCache,
     seed: dict,
-) -> tuple[Optional[dict], list[dict]]:
-    """Sprawdza DNS, przekierowania (blokuje ucieczkę poza .pl/.eu), spam i wyszukuje zakładkę listy."""
+) -> tuple[Optional[dict], list[dict], bool]:
+    """Sprawdza DNS, robots.txt, Crawl-delay, przekierowania i wyszukuje zakładkę listy."""
     url = seed["url"]
     async with sem:
         if not await asyncio.to_thread(is_dns_resolvable, url):
-            return None, []
+            return None, [], False
+
+        allowed, crawl_delay, rp = await robots.check(client, url)
+        if not allowed:
+            return None, [], True
+
+        wait_before_get = max(crawl_delay, random.uniform(*POLITE_DELAY_RANGE))
+        await asyncio.sleep(wait_before_get)
 
         try:
             resp = await client.get(url, follow_redirects=True, timeout=REQUEST_TIMEOUT)
             if resp.status_code >= 400:
-                return None, []
+                return None, [], False
             ctype = resp.headers.get("content-type", "").lower()
             if "text/html" not in ctype:
-                return None, []
+                return None, [], False
         except httpx.HTTPError:
-            return None, []
+            return None, [], False
 
-        # Ponowna sanityzacja po przekierowaniach — odcina wygasłe domeny przekierowujące na spam (np. .cheap)
-        final_home = sanitize_seed_url(str(resp.url))
+        final_home = sanitize_seed_url(str(resp.url), keep_path=True)
         if not final_home:
-            return None, []
+            return None, [], False
 
         final_host = (urlparse(final_home).hostname or "").lower()
         if not final_host.endswith(ALLOWED_TLDS):
-            return None, []
+            return None, [], False
+
+        if _base_domain(final_home) != _base_domain(url):
+            allowed_final, _, rp = await robots.check(client, final_home)
+            if not allowed_final:
+                return None, [], True
 
         soup = BeautifulSoup(resp.text, "html.parser")
         if is_parked_or_spam_page(soup, resp.text):
-            return None, []
+            return None, [], False
 
-        target_url = find_best_events_subpage(soup, final_home)
+        if seed["origin"] == "manual" and urlparse(url).path.strip("/"):
+            target_url = final_home
+        else:
+            target_url = find_best_events_subpage(soup, final_home, rp=rp)
 
         extra_units = (
             discover_linked_units(soup, final_home)
@@ -495,21 +583,22 @@ async def inspect_seed(
             "source_type": seed["source_type"],
             "origin": seed["origin"],
         }
-        return verified, extra_units
+        return verified, extra_units, False
 
 
 async def run_discovery():
     conn = init_sources_table(DB_PATH)
     sem = asyncio.Semaphore(MAX_CONCURRENCY)
+    robots = RobotsCache(USER_AGENT)
 
-    async with httpx.AsyncClient(headers={"User-Agent": API_USER_AGENT}) as api_client:
+    async with httpx.AsyncClient(headers={"User-Agent": USER_AGENT}) as api_client:
         wikidata_seeds = await fetch_gminy_from_wikidata(api_client)
         osm_seeds = await fetch_units_from_osm(api_client)
 
     manual_seeds = load_manual_seeds(MANUAL_SEEDS_TXT)
 
     unique_by_domain: dict[str, dict] = {}
-    for seed in wikidata_seeds + osm_seeds + manual_seeds:
+    for seed in manual_seeds + wikidata_seeds + osm_seeds:
         dom = _base_domain(seed["url"])
         if dom not in unique_by_domain:
             unique_by_domain[dom] = seed
@@ -519,21 +608,26 @@ async def run_discovery():
         conn.close()
         return
 
-    print(f"[3/3] Weryfikuję {len(unique_by_domain)} unikalnych domen (.pl/.eu) i szukam zakładek wydarzeń...")
+    print(
+        f"[3/3] Weryfikuję {len(unique_by_domain)} domen (User-Agent: {USER_AGENT}, "
+        f"z pełnym sprawdzaniem robots.txt)..."
+    )
     saved_count = 0
+    robots_blocked_count = 0
     extra_candidates: dict[str, dict] = {}
 
-    # Osobny klient do stron gminnych: przeglądarkowy User-Agent + verify=False na niepełne certyfikaty SSL
     async with httpx.AsyncClient(
-        headers={"User-Agent": BROWSER_USER_AGENT},
+        headers={"User-Agent": USER_AGENT},
         verify=False,
     ) as site_client:
         results = await asyncio.gather(
-            *[inspect_seed(site_client, sem, seed) for seed in unique_by_domain.values()]
+            *[inspect_seed(site_client, sem, robots, seed) for seed in unique_by_domain.values()]
         )
 
-        for verified, linked_units in results:
-            if verified:
+        for verified, linked_units, was_blocked in results:
+            if was_blocked:
+                robots_blocked_count += 1
+            elif verified:
                 save_source(conn, **verified)
                 saved_count += 1
             for unit in linked_units:
@@ -542,18 +636,23 @@ async def run_discovery():
                     extra_candidates[dom] = unit
 
         if extra_candidates:
-            print(f"  -> Sprawdzam {len(extra_candidates)} dodatkowych stron OSiR/GOK znalezionych na stronach gmin...")
+            print(f"  -> Sprawdzam {len(extra_candidates)} dodatkowych stron OSiR/GOK ze stron gmin...")
             extra_results = await asyncio.gather(
-                *[inspect_seed(site_client, sem, seed) for seed in extra_candidates.values()]
+                *[inspect_seed(site_client, sem, robots, seed) for seed in extra_candidates.values()]
             )
-            for verified, _ in extra_results:
-                if verified:
+            for verified, _, was_blocked in extra_results:
+                if was_blocked:
+                    robots_blocked_count += 1
+                elif verified:
                     save_source(conn, **verified)
                     saved_count += 1
 
     total_active = export_sources_preview(conn, PREVIEW_TXT)
     conn.close()
-    print(f"\nGotowe! Zweryfikowano i zapisano: {saved_count} źródeł.")
+    print(
+        f"\nGotowe! Zweryfikowano i zapisano: {saved_count} źródeł "
+        f"(pominięte przez robots.txt: {robots_blocked_count})."
+    )
     print(f"Łącznie aktywnych źródeł w bazie '{DB_PATH}': {total_active} (podgląd w '{PREVIEW_TXT}').")
 
 
