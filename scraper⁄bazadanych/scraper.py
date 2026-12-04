@@ -23,6 +23,9 @@ from crawl4ai import AsyncWebCrawler, BrowserConfig, CacheMode, CrawlerRunConfig
 from litellm import acompletion
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
+from event_dates import backfill_end_dates, infer_end_date, validate_end_date
+from geocoding import backfill_event_locations, get_coordinates, init_geocode_cache, resolve_city
+
 litellm.suppress_debug_info = True
 litellm.drop_params = True
 
@@ -94,7 +97,7 @@ SPORT_STEMS_RE = re.compile(
     r"(bieg|marszobieg|turniej|mecz|rajd|zawod|puchar|maraton|półmaraton|polmaraton|"
     r"siatk|piłk|pilk|koszyk|tenis|badminton|rower|mtb|kolar|pływ|plyw|basen|lodowisk|"
     r"łyżw|lyzw|nordic|marsz|szach|boks|judo|karate|zapas|taekwondo|mma|fitness|zumba|"
-    r"joga|pilates|hokej|triathlon|duathlon|spływ|splyw|kajak|żegl|zegl|regat|wędkar|"
+    r"joga|pilates|hokej|triathlon|triatlon|duathlon|duatlon|aquathlon|akwatlon|spływ|splyw|kajak|żegl|zegl|regat|wędkar|"
     r"wedkar|strzel|łucznic|lucznic|sport|rekreac|olimpiad|spartakiad|liga|ligow|"
     r"mistrzostw|grand prix|cross|orlik|osir|mosir|csir|gosir|stadion|halow|morsow|"
     r"morsy|narciar|biegówk|biegowk|wspinaczk|lekkoatlet|sztafet|ergometr|trening|sparing)",
@@ -119,6 +122,7 @@ DEDICATED_CALENDAR_PATH_HINTS = ("kalendarz", "calendar", "events", "imprez", "w
 # --- SŁOWNIK I NORMALIZACJA DYSCYPLIN ---
 DisciplineType = Literal[
     "bieganie",
+    "triathlon",
     "nordic walking",
     "piłka nożna",
     "siatkówka",
@@ -142,16 +146,21 @@ ALLOWED_DISCIPLINES = get_args(DisciplineType)
 _PL_TRANS = str.maketrans("ąćęłńóśźż", "acelnoszz")
 
 # Kolejność od najbardziej szczegółowych do ogólnych
+# Dyscypliny wielosportowe: rdzenie pasują też do "pływanie", "bieganie" czy "sporty wodne",
+# dlatego sprawdzane są jako pierwsze, a tytuł z tymi rdzeniami ma pierwszeństwo nad wyborem LLM.
+TRIATHLON_STEMS = ("triathlon", "triatlon", "duathlon", "duatlon", "aquathlon", "akwatlon")
+
 DISCIPLINE_RULES: list[tuple[str, tuple[str, ...]]] = [
-    ("sporty zimowe", ("narciar", "biegowk", "lyzw", "hokej", "morsow", "morsy", "snowboard", "lodowisk")),
+    ("triathlon", TRIATHLON_STEMS),
+    ("sporty zimowe", ("narciar", "biegowk", "lyzw", "hokej", "morsow", "morsy", "snowboard", "lodow")),
     ("nordic walking", ("nordic", "z kijkami")),
-    ("bieganie", ("marszobieg", "maraton", "polmaraton", "bieg", "cross", "sztafet", "triathlon", "duathlon", "trail", "parkrun")),
+    ("bieganie", ("marszobieg", "maraton", "polmaraton", "bieg", "cross", "sztafet", "trail", "parkrun")),
     ("piłka ręczna", ("reczn", "szczypiorn")),
     ("siatkówka", ("siatk", "volleyball")),
     ("koszykówka", ("koszyk", "basket", "3x3")),
     ("piłka nożna", ("pilk", "nozn", "futsal", "halowk", "football", "orlik")),
     ("kolarstwo", ("kolar", "rower", "mtb", "gravel", "szosow")),
-    ("pływanie", ("plywa", "basen", "aquathlon")),
+    ("pływanie", ("plywa", "basen")),
     ("sporty wodne", ("kajak", "splyw", "zeglar", "regat", "wioslar", "sup", "motorowod")),
     ("tenis stołowy", ("tenis stolow", "stolow", "ping-pong", "ping pong", "pingpong")),
     ("tenis i badminton", ("tenis", "badminton", "squash", "padel")),
@@ -180,6 +189,39 @@ def normalize_discipline(raw: Optional[str]) -> str:
             return canonical
 
     return "inne"
+
+
+def normalize_db_disciplines(conn: sqlite3.Connection) -> dict[str, str]:
+    """Sprowadza dyscypliny zapisanych wydarzeń do kanonicznych nazw (np. "Biegi" -> "bieganie").
+
+    Stare wpisy mogły trafić do bazy przed normalizacją, a upsert nie nadpisuje ich nazwy,
+    gdy nowa wartość to "inne". Zwraca mapę zmian {stara nazwa: nowa nazwa}.
+    """
+    changes: dict[str, str] = {}
+    rows = conn.execute("SELECT event_key, discipline, title FROM events").fetchall()
+    for event_key, discipline, title in rows:
+        fixed = resolve_discipline(discipline, title)
+        if fixed != discipline:
+            conn.execute("UPDATE events SET discipline = ? WHERE event_key = ?", (fixed, event_key))
+            changes[discipline] = fixed
+    conn.commit()
+    return changes
+
+
+TITLE_OVERRIDE_DISCIPLINES = ("triathlon",)
+
+
+def resolve_discipline(raw: Optional[str], title: Optional[str]) -> str:
+    """Dyscyplina wydarzenia: wybór LLM znormalizowany, z dwoma wyjątkami:
+    - tytuł z rdzeniem dyscypliny z TITLE_OVERRIDE_DISCIPLINES wygrywa (np. "Garmin Triathlon Tour"
+      opisany przez LLM jako "sporty wodne" -> "triathlon"),
+    - gdy LLM dał "inne", próbujemy wywnioskować dyscyplinę z tytułu.
+    """
+    from_title = normalize_discipline(title)
+    if from_title in TITLE_OVERRIDE_DISCIPLINES:
+        return from_title
+    discipline = normalize_discipline(raw)
+    return from_title if discipline == "inne" else discipline
 
 
 class DailyQuotaExhaustedError(Exception):
@@ -292,8 +334,10 @@ class SportEvent(BaseModel):
         "komunikat_inne",
     ] = "zapowiedz_wydarzenia"
     event_date: Optional[str] = None
+    end_date: Optional[str] = None
     time: Optional[str] = None
     location: Optional[str] = None
+    city: Optional[str] = None
     discipline: DisciplineType = "inne"
     url: Optional[str] = None
     summary: Optional[str] = ""
@@ -319,11 +363,16 @@ class SportEvent(BaseModel):
         return normalize_discipline(value)
 
     @model_validator(mode="after")
+    def _check_end_date(self):
+        # end_date tylko dla wydarzeń wielodniowych; gdy brak – próba odczytu zakresu z tytułu/opisu
+        self.end_date = validate_end_date(self.event_date, self.end_date) or infer_end_date(
+            self.event_date, self.summary, self.title
+        )
+        return self
+
+    @model_validator(mode="after")
     def _infer_discipline_from_title(self):
-        if self.discipline == "inne":
-            inferred = normalize_discipline(self.title)
-            if inferred != "inne":
-                self.discipline = inferred
+        self.discipline = resolve_discipline(self.discipline, self.title)
         return self
 
 
@@ -332,8 +381,10 @@ class EventDetails(BaseModel):
     rejection_reason: Optional[str] = None
     poster_raw_text: Optional[str] = None
     event_date: Optional[str] = None
+    end_date: Optional[str] = None
     time: Optional[str] = None
     location: Optional[str] = None
+    city: Optional[str] = None
     summary: Optional[str] = None
 
 
@@ -382,6 +433,11 @@ def is_past_event(event_date: Optional[str]) -> bool:
         return False
 
 
+def event_last_day(event: "SportEvent") -> Optional[str]:
+    """Ostatni dzień wydarzenia: end_date dla wielodniowych, inaczej event_date."""
+    return event.end_date or event.event_date
+
+
 def has_past_year_in_url(url: Optional[str]) -> bool:
     if not url:
         return False
@@ -414,8 +470,12 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
             event_key TEXT PRIMARY KEY,
             title TEXT NOT NULL,
             event_date TEXT,
+            end_date TEXT,
             time TEXT,
             location TEXT,
+            city TEXT,
+            lat REAL,
+            lon REAL,
             discipline TEXT NOT NULL,
             url TEXT,
             summary TEXT NOT NULL,
@@ -432,6 +492,13 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
             conn.execute(f"ALTER TABLE pages ADD COLUMN {col} TEXT")
         except sqlite3.OperationalError:
             pass
+    # migracja starszych baz: lokalizacja wydarzeń
+    for col, col_type in (("city", "TEXT"), ("lat", "REAL"), ("lon", "REAL"), ("end_date", "TEXT")):
+        try:
+            conn.execute(f"ALTER TABLE events ADD COLUMN {col} {col_type}")
+        except sqlite3.OperationalError:
+            pass
+    init_geocode_cache(conn)
     conn.commit()
     return conn
 
@@ -572,23 +639,35 @@ def upsert_event(conn: sqlite3.Connection, event: SportEvent, source_page: str) 
     event_key = make_event_key(event, source_page)
     exists = conn.execute("SELECT 1 FROM events WHERE event_key = ?", (event_key,)).fetchone()
 
-    discipline = normalize_discipline(event.discipline)
-    if discipline == "inne":
-        discipline = normalize_discipline(event.title)
+    discipline = resolve_discipline(event.discipline, event.title)
     summary = (event.summary or "").strip()
+
+    # miasto ustalane lokalnie; współrzędne ze słownika/cache (Wikidata dopiero w backfill przed eksportem)
+    city = resolve_city(
+        conn, llm_city=event.city, location=event.location, title=event.title,
+        summary=summary, url=event.url, source_page=source_page,
+    )
+    coords = get_coordinates(conn, city)
+    lat, lon = coords if coords else (None, None)
 
     conn.execute(
         """
         INSERT INTO events (
-            event_key, title, event_date, time, location, discipline,
+            event_key, title, event_date, end_date, time, location, city, lat, lon, discipline,
             url, summary, source_page, first_seen, last_seen
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(event_key) DO UPDATE SET
             title = excluded.title,
             event_date = COALESCE(excluded.event_date, events.event_date),
+            end_date = COALESCE(excluded.end_date, events.end_date),
             time = COALESCE(excluded.time, events.time),
             location = COALESCE(excluded.location, events.location),
+            city = COALESCE(excluded.city, events.city),
+            lat = CASE WHEN excluded.lat IS NOT NULL THEN excluded.lat
+                       WHEN excluded.city IS NULL OR excluded.city = events.city THEN events.lat END,
+            lon = CASE WHEN excluded.lat IS NOT NULL THEN excluded.lon
+                       WHEN excluded.city IS NULL OR excluded.city = events.city THEN events.lon END,
             discipline = CASE
                 WHEN excluded.discipline != 'inne' THEN excluded.discipline
                 ELSE events.discipline
@@ -604,8 +683,12 @@ def upsert_event(conn: sqlite3.Connection, event: SportEvent, source_page: str) 
             event_key,
             event.title.strip(),
             event.event_date,
+            validate_end_date(event.event_date, event.end_date),
             event.time,
             event.location,
+            city,
+            lat,
+            lon,
             discipline,
             event.url,
             summary,
@@ -625,12 +708,17 @@ def delete_event(conn: sqlite3.Connection, event: SportEvent, source_page: str) 
 
 
 def export_db_to_json(conn: sqlite3.Connection, output_file: str = OUTPUT_JSON) -> int:
+    """Eksportuje nadchodzące wydarzenia (oraz te bez daty). Zakończone zostają w bazie jako historia."""
+    today = date.today().isoformat()
     rows = conn.execute(
         """
-        SELECT title, event_date, time, location, discipline, url, summary, source_page, first_seen
+        SELECT event_key AS id, title, event_date, end_date, time, location, city, lat, lon, discipline,
+               url, summary, source_page, first_seen
         FROM events
+        WHERE event_date IS NULL OR substr(COALESCE(end_date, event_date), 1, 10) >= ?
         ORDER BY event_date IS NULL, event_date ASC, title ASC
-        """
+        """,
+        (today,),
     ).fetchall()
     data = [dict(row) for row in rows]
     with open(output_file, "w", encoding="utf-8") as f:
@@ -1113,7 +1201,9 @@ async def extract_batch_events(
         f"POMIŃ inwestycje/remonty, przetargi, konkursy ofert, relacje/wyniki/sukcesy z przeszłości i komunikaty techniczne.\n"
         f"Zwróć JSON: {{\"events\": [{{\"site_id\": \"S1\", \"title\": \"...\", "
         f"\"article_type\": \"zapowiedz_wydarzenia\", \"event_date\": \"YYYY-MM-DD lub null\", "
+        f"\"end_date\": \"YYYY-MM-DD ostatniego dnia, tylko dla wydarzeń wielodniowych, inaczej null\", "
         f"\"time\": \"HH:MM lub null\", \"location\": \"... lub null\", "
+        f"\"city\": \"miejscowość wydarzenia w mianowniku lub null\", "
         f"\"discipline\": \"WYŁĄCZNIE jedna wartość z: {allowed_str}\", "
         f"\"url\": \"czysty URL z linii\", \"summary\": \"1 zdanie\"}}]}}.\n"
         f"Nie wpisuj daty publikacji jako event_date. Brak wydarzeń => {{\"events\": []}}.\n\n"
@@ -1286,8 +1376,10 @@ async def extract_detail_from_text(
     prompt = (
         f"Dzisiaj jest {today}. Artykuł: \"{event_title}\".\n"
         f"Zwróć JSON: {{\"is_upcoming_sport_event\": true/false, \"rejection_reason\": \"... lub null\", "
-        f"\"event_date\": \"YYYY-MM-DD lub null\", \"time\": \"HH:MM lub null\", "
-        f"\"location\": \"... lub null\", \"summary\": \"1 zdanie lub null\"}}.\n"
+        f"\"event_date\": \"YYYY-MM-DD lub null\", "
+        f"\"end_date\": \"YYYY-MM-DD ostatniego dnia, tylko dla wydarzeń wielodniowych, inaczej null\", "
+        f"\"time\": \"HH:MM lub null\", \"location\": \"... lub null\", \"city\": \"miejscowość wydarzenia w mianowniku lub null\", "
+        f"\"summary\": \"1 zdanie lub null\"}}.\n"
         f"Ustaw is_upcoming_sport_event=false dla relacji/wyników z przeszłości, sukcesów, remontów/inwestycji, "
         f"przetargów, konkursów ofert i wydarzeń czysto kulturalnych. "
         f"Jeśli tekst tylko odsyła do plakatu/grafiki, zostaw true. Nie podawaj daty publikacji jako event_date.\n\n"
@@ -1322,7 +1414,9 @@ async def extract_details_from_posters(
         f"1. Odczytaj z plakatu napisy z datą, godziną startu i miejscem -> wpisz dosłownie do \"poster_raw_text\".\n"
         f"2. Zwróć JSON: {{\"is_upcoming_sport_event\": true/false, \"rejection_reason\": \"... lub null\", "
         f"\"poster_raw_text\": \"... lub null\", \"event_date\": \"YYYY-MM-DD lub null\", "
-        f"\"time\": \"HH:MM lub null\", \"location\": \"... lub null\", \"summary\": \"1 zdanie lub null\"}}.\n"
+        f"\"end_date\": \"YYYY-MM-DD ostatniego dnia, tylko dla wydarzeń wielodniowych, inaczej null\", "
+        f"\"time\": \"HH:MM lub null\", \"location\": \"... lub null\", "
+        f"\"city\": \"miejscowość wydarzenia w mianowniku lub null\", \"summary\": \"1 zdanie lub null\"}}.\n"
         f"Ustaw is_upcoming_sport_event=false dla relacji z przeszłości, remontów lub nie-sportu. Nie zgaduj."
     )
 
@@ -1352,10 +1446,16 @@ async def extract_details_from_posters(
 def _merge_details(event: SportEvent, details: EventDetails) -> None:
     if not event.event_date and details.event_date:
         event.event_date = details.event_date
+    if not event.end_date:
+        event.end_date = validate_end_date(event.event_date, details.end_date) or infer_end_date(
+            event.event_date, details.summary, details.poster_raw_text
+        )
     if not event.time and details.time:
         event.time = details.time
     if not event.location and details.location:
         event.location = details.location
+    if not event.city and details.city:
+        event.city = details.city
     if details.summary and len(details.summary.strip()) > len((event.summary or "").strip()):
         event.summary = details.summary.strip()
     if event.discipline == "inne":
@@ -1416,8 +1516,8 @@ async def enrich_event_from_detail_page(
                 return True, False, False
             _merge_details(event, details)
 
-        if is_past_event(event.event_date):
-            print(f"    [ODFILTROWANO] Wydarzenie już się odbyło ({event.event_date}).")
+        if is_past_event(event_last_day(event)):
+            print(f"    [ODFILTROWANO] Wydarzenie już się odbyło ({event_last_day(event)}).")
             return True, False, False
 
     still_missing = not (event.event_date and event.time and event.location)
@@ -1453,8 +1553,8 @@ async def enrich_event_from_detail_page(
                     f"godz={event.time}, miejsce={event.location}"
                 )
 
-                if is_past_event(event.event_date):
-                    print(f"    [ODFILTROWANO PO PLAKACIE] Data z przeszłości ({event.event_date}).")
+                if is_past_event(event_last_day(event)):
+                    print(f"    [ODFILTROWANO PO PLAKACIE] Data z przeszłości ({event_last_day(event)}).")
                     return True, False, False
 
     return did_llm, True, had_transient_error
@@ -1515,12 +1615,13 @@ async def flush_batch(
         event_clean = (event.url or "").split("#")[0].rstrip("/")
         has_distinct_url = bool(event_clean) and event_clean != base_clean
 
-        if is_past_event(event.event_date):
+        if is_past_event(event_last_day(event)):
             if not has_distinct_url:
                 stats["rejected_events"] += 1
-                print(f"  [POMINIĘTO PRZESZŁE={event.event_date}] {event.title}")
+                print(f"  [POMINIĘTO PRZESZŁE={event_last_day(event)}] {event.title}")
                 continue
             event.event_date = None
+            event.end_date = None
 
         events_per_site[source_url].append(event)
 
@@ -1730,6 +1831,11 @@ async def scrape_municipalities(urls: list[str]):
         print("\n[STOP] Przerwano ręcznie.")
     finally:
         await lazy_crawler.close()
+        normalize_db_disciplines(conn)
+        backfill_end_dates(conn)
+        located = backfill_event_locations(conn)
+        if located:
+            print(f"[GEO] Uzupełniono współrzędne dla {located} wydarzeń.")
         total_exported = export_db_to_json(conn, OUTPUT_JSON)
         conn.close()
         total_tokens = stats["prompt_tokens"] + stats["completion_tokens"]

@@ -15,5 +15,10 @@ export default defineConfig({
     fs: {
       allow: [".."],
     },
+    // API kont (backend/app.py, uvicorn na porcie 8000)
+    proxy: { "/api": "http://localhost:8000" },
+  },
+  preview: {
+    proxy: { "/api": "http://localhost:8000" },
   },
 });
