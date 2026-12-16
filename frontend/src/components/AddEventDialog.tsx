@@ -7,7 +7,26 @@ import { inputClass } from "@/lib/styles";
 
 interface AddEventDialogProps {
   onClose: () => void;
-  onCreated: (event: UserEvent) => void;
+  /** po dodaniu albo zapisaniu zmian */
+  onSaved: (event: UserEvent) => void;
+  /** wydarzenie do edycji; bez niego formularz dodaje nowe */
+  editing?: UserEvent;
+  /** edytuje administrator cudze wydarzenie – autor dostanie maila */
+  editingAsAdmin?: boolean;
+}
+
+function toForm(event: UserEvent): NewEvent {
+  return {
+    title: event.title,
+    event_date: event.event_date?.slice(0, 10) ?? "",
+    end_date: event.end_date?.slice(0, 10) ?? null,
+    time: event.time,
+    location: event.location ?? "",
+    city: event.city ?? "",
+    discipline: event.discipline,
+    url: event.url,
+    summary: event.summary,
+  };
 }
 
 function todayIso(): string {
@@ -39,8 +58,10 @@ const EMPTY: NewEvent = {
   summary: "",
 };
 
-export function AddEventDialog({ onClose, onCreated }: AddEventDialogProps) {
-  const [form, setForm] = useState<NewEvent>(EMPTY);
+export function AddEventDialog({ onClose, onSaved, editing, editingAsAdmin = false }: AddEventDialogProps) {
+  const [form, setForm] = useState<NewEvent>(() => (editing ? toForm(editing) : EMPTY));
+  // trwające wydarzenie wielodniowe może mieć start w przeszłości – wtedy go nie blokujemy
+  const minStart = editing && form.event_date === editing.event_date?.slice(0, 10) ? form.event_date : todayIso();
   const [disciplines, setDisciplines] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -69,24 +90,31 @@ export function AddEventDialog({ onClose, onCreated }: AddEventDialogProps) {
 
     setSubmitting(true);
     try {
-      const created = await api.createUserEvent({
+      const payload = {
         ...form,
         end_date: form.end_date || null,
         time: form.time || null,
         url: form.url?.trim() || null,
-      });
-      onCreated(created);
+      };
+      const saved = editing ? await api.updateUserEvent(editing.id, payload) : await api.createUserEvent(payload);
+      onSaved(saved);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Nie udało się dodać wydarzenia.");
+      setError(err instanceof Error ? err.message : "Nie udało się zapisać wydarzenia.");
     } finally {
       setSubmitting(false);
     }
   };
 
   return (
-    <Modal title="Dodaj wydarzenie" onClose={onClose} className="max-w-lg">
+    <Modal title={editing ? "Edytuj wydarzenie" : "Dodaj wydarzenie"} onClose={onClose} className="max-w-lg">
       <p className="mb-4 text-sm text-muted-foreground">
-        Organizujesz wydarzenie, którego nie ma na liście? Dodaj je – pojawi się od razu z Twoją nazwą użytkownika.
+        {!editing
+          ? "Organizujesz wydarzenie, którego nie ma na liście? Dodaj je – pojawi się od razu z Twoją nazwą użytkownika."
+          : editingAsAdmin
+            ? `Edytujesz wydarzenie użytkownika ${editing.added_by}. Autor dostanie maila z listą zmienionych pól.`
+            : editing.hidden
+              ? "Wydarzenie jest ukryte po zgłoszeniu. Po zapisaniu zmian administrator dostanie informację i sprawdzi je ponownie."
+              : "Zmiany będą widoczne od razu."}
       </p>
       <form className="space-y-3" onSubmit={onSubmit} noValidate>
         <Field label="Nazwa wydarzenia">
@@ -106,7 +134,7 @@ export function AddEventDialog({ onClose, onCreated }: AddEventDialogProps) {
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           <Field label="Data">
-            <input type="date" min={todayIso()} className={inputClass} value={form.event_date} onChange={(e) => set("event_date", e.target.value)} />
+            <input type="date" min={minStart} className={inputClass} value={form.event_date} onChange={(e) => set("event_date", e.target.value)} />
           </Field>
           <Field label="Do" optional>
             <input
@@ -181,7 +209,7 @@ export function AddEventDialog({ onClose, onCreated }: AddEventDialogProps) {
             Anuluj
           </Button>
           <Button type="submit" disabled={submitting}>
-            {submitting ? "Dodawanie…" : "Dodaj wydarzenie"}
+            {submitting ? "Zapisywanie…" : editing ? "Zapisz zmiany" : "Dodaj wydarzenie"}
           </Button>
         </div>
       </form>

@@ -1,0 +1,24 @@
+[Unit]
+Description=RUN.ING – scraper wydarzeń
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@USER@
+WorkingDirectory=@SCRAPER_DIR@
+EnvironmentFile=-@SCRAPER_DIR@/.env
+# dane poza repozytorium – git pull ich nie dotyka
+Environment=USERS_DB_PATH=@DATA_DIR@/users.db
+Environment=SCRAPER_DB_PATH=@DATA_DIR@/wydarzenia.db
+Environment=EVENTS_JSON=@DATA_DIR@/wydarzenia_sportowe.json
+ExecStart="@SCRAPER_DIR@/.venv/bin/python" scraper.py
+# scraper może trwać długo (Chromium + limity API); niski priorytet, żeby nie spowalniał strony
+TimeoutStartSec=3h
+Nice=10
+IOSchedulingClass=idle
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full

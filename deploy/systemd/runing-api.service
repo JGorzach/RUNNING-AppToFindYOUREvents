@@ -1,0 +1,27 @@
+[Unit]
+Description=RUN.ING – strona i API (uvicorn)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+Group=@USER@
+WorkingDirectory=@REPO_DIR@/backend
+EnvironmentFile=-@REPO_DIR@/backend/.env
+# dane poza repozytorium – git pull ich nie dotyka
+Environment=USERS_DB_PATH=@DATA_DIR@/users.db
+Environment=SCRAPER_DB_PATH=@DATA_DIR@/wydarzenia.db
+Environment=EVENTS_JSON=@DATA_DIR@/wydarzenia_sportowe.json
+# 1 worker: limity prób logowania są trzymane w pamięci procesu
+ExecStart="@REPO_DIR@/backend/.venv/bin/uvicorn" app:app --host 127.0.0.1 --port 8000 --workers 1 --proxy-headers
+Restart=always
+RestartSec=3
+
+# utwardzenie: brak eskalacji uprawnień, /usr /etc /boot tylko do odczytu
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

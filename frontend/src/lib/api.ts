@@ -10,6 +10,29 @@ export interface UserEvent extends SportEvent {
   id: string;
   added_by: string;
   can_delete: boolean;
+  can_edit: boolean;
+  /** ukryte po zgłoszeniach – widzi je tylko autor i administrator */
+  hidden: boolean;
+}
+
+export const REPORT_REASONS = {
+  broken_link: "Link nie działa",
+  wrong_link: "Link prowadzi do niewłaściwej strony",
+  personal_data: "Zawiera czyjeś dane osobowe",
+  wrong_info: "Błędne informacje (data, miejsce, opis)",
+  fake: "Spam lub nieprawdziwe wydarzenie",
+  other: "Inny problem",
+} as const;
+export type ReportReason = keyof typeof REPORT_REASONS;
+
+export interface ReportedEvent {
+  event_id: string;
+  title: string;
+  url: string | null;
+  added_by: string | null;
+  hidden: boolean;
+  exists: boolean;
+  reports: { reason: ReportReason; reason_label: string; details: string | null; reporter: string; created_at: string }[];
 }
 
 export interface NewEvent {
@@ -54,6 +77,8 @@ const FIELD_NAMES: Record<string, string> = {
   event_date: "Data",
   end_date: "Data zakończenia",
   url: "Link",
+  details: "Opis problemu",
+  note: "Wiadomość do autora",
 };
 
 /** Zamienia odpowiedź błędu FastAPI (tekst albo lista błędów walidacji) na czytelny komunikat. */
@@ -98,9 +123,13 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 const post = (body: unknown): RequestInit => ({ method: "POST", body: JSON.stringify(body) });
 
 export const api = {
+  events: () => request<SportEvent[]>("/api/events"),
   me: () => request<User | null>("/api/auth/me"),
+  /** Tworzy nieaktywne konto i wysyła link aktywacyjny (bez logowania). */
   register: (email: string, username: string, password: string) =>
-    request<User>("/api/auth/register", post({ email, username, password })),
+    request<{ email: string }>("/api/auth/register", post({ email, username, password })),
+  verifyEmail: (token: string) => request<User>("/api/auth/verify-email", post({ token })),
+  resendVerification: (login: string) => request<null>("/api/auth/verify-email/resend", post({ login })),
   login: (login: string, password: string) => request<User>("/api/auth/login", post({ login, password })),
   logout: () => request<null>("/api/auth/logout", { method: "POST" }),
   requestPasswordReset: (email: string) => request<null>("/api/auth/password-reset/request", post({ email })),
@@ -115,6 +144,14 @@ export const api = {
   disciplines: () => request<string[]>("/api/disciplines"),
   userEvents: () => request<UserEvent[]>("/api/user-events"),
   createUserEvent: (event: NewEvent) => request<UserEvent>("/api/user-events", post(event)),
+  updateUserEvent: (eventId: string, event: NewEvent) =>
+    request<UserEvent>(`/api/user-events/${encodeURIComponent(eventId)}`, { method: "PUT", body: JSON.stringify(event) }),
   deleteUserEvent: (eventId: string) =>
     request<null>(`/api/user-events/${encodeURIComponent(eventId)}`, { method: "DELETE" }),
+
+  report: (eventId: string, reason: ReportReason, details: string | null) =>
+    request<{ hidden: boolean }>("/api/reports", post({ event_id: eventId, reason, details })),
+  adminReports: () => request<ReportedEvent[]>("/api/admin/reports"),
+  resolveReport: (eventId: string, action: "dismiss" | "hide" | "delete", note: string | null = null) =>
+    request<null>(`/api/admin/reports/${encodeURIComponent(eventId)}/resolve`, post({ action, note })),
 };

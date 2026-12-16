@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { api, type User } from "@/lib/api";
 
-export type AuthDialogMode = "login" | "register" | "forgot" | "reset";
+export type AuthDialogMode = "login" | "register" | "forgot" | "reset" | "verified";
 
 interface AuthState {
   user: User | null;
@@ -9,7 +9,11 @@ interface AuthState {
   loading: boolean;
   savedIds: Set<string>;
   login: (login: string, password: string) => Promise<void>;
-  register: (email: string, username: string, password: string) => Promise<void>;
+  /** zwraca adres, na który wysłano link aktywacyjny */
+  register: (email: string, username: string, password: string) => Promise<string>;
+  resendVerification: (login: string) => Promise<void>;
+  /** wynik kliknięcia linku aktywacyjnego (?verify=...) */
+  verifyResult: { ok: boolean; message: string } | null;
   logout: () => Promise<void>;
   requestPasswordReset: (email: string) => Promise<void>;
   confirmPasswordReset: (password: string) => Promise<void>;
@@ -21,12 +25,12 @@ interface AuthState {
 
 const AuthContext = createContext<AuthState | null>(null);
 
-/** Token z linku w mailu (?reset=...) – usuwany z paska adresu od razu po odczycie. */
-function takeResetTokenFromUrl(): string | null {
+/** Token z linku w mailu (?reset=... / ?verify=...) – usuwany z paska adresu od razu po odczycie. */
+function takeTokenFromUrl(param: "reset" | "verify"): string | null {
   const url = new URL(window.location.href);
-  const token = url.searchParams.get("reset");
+  const token = url.searchParams.get(param);
   if (token) {
-    url.searchParams.delete("reset");
+    url.searchParams.delete(param);
     window.history.replaceState(null, "", url.pathname + url.search + url.hash);
   }
   return token;
@@ -36,7 +40,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
   const [savedIds, setSavedIds] = useState<Set<string>>(new Set());
-  const [resetToken] = useState<string | null>(takeResetTokenFromUrl);
+  const [resetToken] = useState<string | null>(() => takeTokenFromUrl("reset"));
+  const [verifyToken] = useState<string | null>(() => takeTokenFromUrl("verify"));
+  const [verifyResult, setVerifyResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [authDialog, setAuthDialog] = useState<AuthDialogMode | null>(resetToken ? "reset" : null);
 
   const loadSaved = useCallback(async () => {
@@ -44,6 +50,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
+    // link aktywacyjny z maila: potwierdź konto i zaloguj; inaczej zwykłe sprawdzenie sesji
+    if (verifyToken) {
+      api
+        .verifyEmail(verifyToken)
+        .then(async (me) => {
+          setUser(me);
+          await loadSaved();
+          setVerifyResult({ ok: true, message: `Konto ${me.username} jest aktywne. Jesteś zalogowany.` });
+        })
+        .catch((err) => {
+          setVerifyResult({ ok: false, message: err instanceof Error ? err.message : "Nie udało się aktywować konta." });
+          return api.me().then(setUser).catch(() => setUser(null));
+        })
+        .finally(() => {
+          setAuthDialog("verified");
+          setLoading(false);
+        });
+      return;
+    }
     api
       .me()
       .then(async (me) => {
@@ -52,7 +77,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       })
       .catch(() => setUser(null)) // backend niedostępny – strona działa bez kont
       .finally(() => setLoading(false));
-  }, [loadSaved]);
+  }, [loadSaved, verifyToken]);
 
   const login = useCallback(
     async (loginOrEmail: string, password: string) => {
@@ -64,9 +89,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const register = useCallback(async (email: string, username: string, password: string) => {
-    setUser(await api.register(email, username, password));
-    setSavedIds(new Set());
-    setAuthDialog(null);
+    const result = await api.register(email, username, password);
+    return result.email;
+  }, []);
+
+  const resendVerification = useCallback(async (login: string) => {
+    await api.resendVerification(login);
   }, []);
 
   const logout = useCallback(async () => {
@@ -120,6 +148,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       savedIds,
       login,
       register,
+      resendVerification,
+      verifyResult,
       logout,
       requestPasswordReset,
       confirmPasswordReset,
@@ -128,7 +158,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       openAuthDialog: setAuthDialog,
       closeAuthDialog,
     }),
-    [user, loading, savedIds, login, register, logout, requestPasswordReset, confirmPasswordReset, toggleSaved, authDialog, closeAuthDialog]
+    [user, loading, savedIds, login, register, resendVerification, verifyResult, logout, requestPasswordReset, confirmPasswordReset, toggleSaved, authDialog, closeAuthDialog]
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

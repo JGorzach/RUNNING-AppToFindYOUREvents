@@ -1,0 +1,7 @@
+# zależności scrapera (scraper.py, discover_sources.py, clean_data.py)
+crawl4ai>=0.6
+litellm>=1.50
+httpx>=0.27
+beautifulsoup4>=4.12
+pydantic>=2.7
+python-dotenv>=1.0

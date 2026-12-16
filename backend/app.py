@@ -23,15 +23,24 @@ try:
 except ImportError:
     pass
 
+import os  # noqa: E402
 import sqlite3  # noqa: E402
 
-from fastapi import Depends, FastAPI, status  # noqa: E402
+from fastapi import Depends, FastAPI, HTTPException, status  # noqa: E402
+from fastapi.responses import JSONResponse  # noqa: E402
+from fastapi.staticfiles import StaticFiles  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
 import auth  # noqa: E402
+import reports  # noqa: E402
+import scraped_events  # noqa: E402
 import user_events  # noqa: E402
 from auth import current_user  # noqa: E402
 from db import db, init_db, now  # noqa: E402
+
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Zbudowany frontend (npm run build). Jeśli istnieje, backend serwuje też stronę – wystarczy jeden proces.
+FRONTEND_DIST = os.getenv("FRONTEND_DIST", os.path.join(PROJECT_DIR, "frontend", "dist"))
 
 
 @asynccontextmanager
@@ -43,6 +52,23 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="RUN.ING API", lifespan=lifespan)
 app.include_router(auth.router)
 app.include_router(user_events.router)
+app.include_router(reports.router)
+
+
+@app.get("/api/events")
+def events() -> JSONResponse:
+    """Wydarzenia ze scrapera, bez ukrytych po zgłoszeniach.
+
+    Plik czytany ponownie po każdym scrapowaniu – nie trzeba przebudowywać strony."""
+    try:
+        data = scraped_events.load()
+    except FileNotFoundError:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Brak pliku z wydarzeniami – uruchom scraper.")
+    with db() as conn:
+        hidden = reports.hidden_ids(conn)
+    return JSONResponse(
+        [e for e in data if e.get("id") not in hidden], headers={"Cache-Control": "no-store"}
+    )
 
 
 class SaveRequest(BaseModel):
@@ -71,3 +97,8 @@ def save_event(body: SaveRequest, user: sqlite3.Row = Depends(current_user)) -> 
 def unsave_event(event_id: str, user: sqlite3.Row = Depends(current_user)) -> None:
     with db() as conn:
         conn.execute("DELETE FROM saved_events WHERE user_id = ? AND event_id = ?", (user["id"], event_id))
+
+
+# Musi być na końcu: "/" łapie wszystko, czego nie obsłużyły endpointy /api.
+if os.path.isdir(FRONTEND_DIST):
+    app.mount("/", StaticFiles(directory=FRONTEND_DIST, html=True), name="frontend")

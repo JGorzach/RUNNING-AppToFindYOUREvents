@@ -2,6 +2,7 @@ import { useState, type FormEvent, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Modal } from "@/components/Modal";
 import { inputClass } from "@/lib/styles";
+import { ApiError } from "@/lib/api";
 import { useAuth, type AuthDialogMode } from "./AuthContext";
 
 const TITLES: Record<AuthDialogMode, string> = {
@@ -9,6 +10,7 @@ const TITLES: Record<AuthDialogMode, string> = {
   register: "Załóż konto",
   forgot: "Nie pamiętasz hasła?",
   reset: "Ustaw nowe hasło",
+  verified: "Aktywacja konta",
 };
 
 export function AuthDialog() {
@@ -38,7 +40,16 @@ function LinkButton({ onClick, children }: { onClick: () => void; children: Reac
 }
 
 function AuthForm({ mode }: { mode: AuthDialogMode }) {
-  const { openAuthDialog, closeAuthDialog, login, register, requestPasswordReset, confirmPasswordReset } = useAuth();
+  const {
+    openAuthDialog,
+    closeAuthDialog,
+    login,
+    register,
+    resendVerification,
+    verifyResult,
+    requestPasswordReset,
+    confirmPasswordReset,
+  } = useAuth();
   const [email, setEmail] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -46,6 +57,23 @@ function AuthForm({ mode }: { mode: AuthDialogMode }) {
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  // login/e-mail konta czekającego na aktywację – pokazuje przycisk "wyślij link ponownie"
+  const [pendingActivation, setPendingActivation] = useState<string | null>(null);
+
+  const onResend = async () => {
+    if (!pendingActivation) return;
+    setError(null);
+    setSubmitting(true);
+    try {
+      await resendVerification(pendingActivation);
+      setInfo("Jeśli konto czeka na aktywację, wysłaliśmy nowy link aktywacyjny. Sprawdź skrzynkę (także spam).");
+      setPendingActivation(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Nie udało się wysłać linku.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   const needsNewPassword = mode === "register" || mode === "reset";
 
@@ -57,7 +85,14 @@ function AuthForm({ mode }: { mode: AuthDialogMode }) {
     setSubmitting(true);
     try {
       if (mode === "login") await login(email.trim(), password);
-      else if (mode === "register") await register(email.trim(), username.trim(), password);
+      else if (mode === "register") {
+        const sentTo = await register(email.trim(), username.trim(), password);
+        setInfo(
+          `Wysłaliśmy link aktywacyjny na ${sentTo}. Kliknij go, aby aktywować konto – link jest ważny 48 godzin. ` +
+            "Sprawdź też folder spam."
+        );
+        setPendingActivation(sentTo);
+      }
       else if (mode === "reset") await confirmPasswordReset(password);
       else {
         await requestPasswordReset(email.trim());
@@ -68,10 +103,35 @@ function AuthForm({ mode }: { mode: AuthDialogMode }) {
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Coś poszło nie tak.");
+      // 403 przy logowaniu = poprawne hasło, ale konto nieaktywne
+      if (mode === "login" && err instanceof ApiError && err.status === 403) setPendingActivation(email.trim());
     } finally {
       setSubmitting(false);
     }
   };
+
+  if (mode === "verified") {
+    return (
+      <Modal title={TITLES.verified} onClose={closeAuthDialog}>
+        <p role={verifyResult?.ok ? "status" : "alert"} className={verifyResult?.ok ? "text-sm" : "text-sm text-destructive"}>
+          {verifyResult?.message ?? "Sprawdzanie linku…"}
+        </p>
+        <Button
+          className="mt-4 w-full"
+          variant={verifyResult?.ok ? "default" : "outline"}
+          onClick={() => (verifyResult?.ok ? closeAuthDialog() : openAuthDialog("login"))}
+        >
+          {verifyResult?.ok ? "Przejdź do wydarzeń" : "Zaloguj się"}
+        </Button>
+      </Modal>
+    );
+  }
+
+  const resendButton = pendingActivation && (
+    <Button type="button" variant="outline" className="w-full" disabled={submitting} onClick={() => void onResend()}>
+      Wyślij link aktywacyjny ponownie
+    </Button>
+  );
 
   const submitLabel = { login: "Zaloguj się", register: "Załóż konto", forgot: "Wyślij link", reset: "Zmień hasło" }[mode];
 
@@ -82,6 +142,12 @@ function AuthForm({ mode }: { mode: AuthDialogMode }) {
           <p role="status" className="text-sm">
             {info}
           </p>
+          {error && (
+            <p role="alert" className="text-sm text-destructive">
+              {error}
+            </p>
+          )}
+          {resendButton}
           <Button className="w-full" variant="outline" onClick={() => openAuthDialog("login")}>
             Wróć do logowania
           </Button>
@@ -176,6 +242,7 @@ function AuthForm({ mode }: { mode: AuthDialogMode }) {
           <Button type="submit" className="w-full" disabled={submitting}>
             {submitting ? "Proszę czekać…" : submitLabel}
           </Button>
+          {resendButton}
         </form>
       )}
 

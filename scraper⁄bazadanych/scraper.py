@@ -37,8 +37,9 @@ except ImportError:
 
 # --- ŚCIEŻKI I KONFIGURACJA ---
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "wydarzenia.db")
-OUTPUT_JSON = os.path.join(BASE_DIR, "wydarzenia_sportowe.json")
+# na serwerze dane trzymamy poza repozytorium (deploy/ ustawia te zmienne)
+DB_PATH = os.getenv("SCRAPER_DB_PATH", os.path.join(BASE_DIR, "wydarzenia.db"))
+OUTPUT_JSON = os.getenv("EVENTS_JSON", os.path.join(BASE_DIR, "wydarzenia_sportowe.json"))
 
 CONTACT_EMAIL = os.getenv("CONTACT_EMAIL", "kontakt-nie-ustawiono@example.com")
 BOT_USER_AGENT = f"GminySportEventsAggregator/2.1 (+mailto:{CONTACT_EMAIL})"

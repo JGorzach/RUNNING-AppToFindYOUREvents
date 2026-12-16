@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import eventsData from "../../scraper⁄bazadanych/wydarzenia_sportowe.json";
 import { EventCard, type SportEvent } from "./components/EventCard";
 import { Button } from "@/components/ui/button";
-import { Bookmark, LocateFixed, LogOut, MapPin, Plus, UserRound } from "lucide-react";
+import { Bookmark, Flag, LocateFixed, LogOut, MapPin, Plus, UserRound } from "lucide-react";
 import { CITIES, distanceKm, resolveEventCity, type Coords } from "@/lib/geo";
 import { useAuth } from "@/auth/AuthContext";
 import { AuthDialog } from "@/auth/AuthDialog";
 import { AddEventDialog } from "@/components/AddEventDialog";
+import { ThemeToggle } from "@/components/ThemeToggle";
+import { ReportDialog } from "@/components/ReportDialog";
+import { AdminReportsDialog } from "@/components/AdminReportsDialog";
 import { api, type UserEvent } from "@/lib/api";
 
 const ALL = "wszystkie";
@@ -38,9 +40,26 @@ function isPastEvent(event: SportEvent, today: string): boolean {
 export default function App() {
   const { user, loading: authLoading, savedIds, toggleSaved, openAuthDialog, logout } = useAuth();
 
-  // wydarzenia dodane przez użytkowników (backend); can_delete zależy od zalogowanego, więc odświeżamy po zmianie konta
+  // zwiększane, gdy trzeba pobrać listy od nowa (np. wydarzenie ukryte po zgłoszeniu)
+  const [reloadKey, setReloadKey] = useState(0);
+  const reload = useCallback(() => setReloadKey((k) => k + 1), []);
+
+  // wydarzenia ze scrapera – pobierane przy otwarciu strony, więc zawsze aktualne po ostatnim scrapowaniu
+  const [scrapedEvents, setScrapedEvents] = useState<SportEvent[]>([]);
+  const [eventsStatus, setEventsStatus] = useState<"loading" | "ok" | "error">("loading");
+  useEffect(() => {
+    api
+      .events()
+      .then((list) => {
+        setScrapedEvents(list);
+        setEventsStatus("ok");
+      })
+      .catch(() => setEventsStatus("error"));
+  }, [reloadKey]);
+
   const [userEvents, setUserEvents] = useState<UserEvent[]>([]);
   const [addEventOpen, setAddEventOpen] = useState(false);
+  // wydarzenia dodane przez użytkowników; can_delete i hidden zależą od zalogowanego, więc odświeżamy po zmianie konta
   useEffect(() => {
     if (authLoading) return;
     let cancelled = false;
@@ -51,14 +70,27 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [user, authLoading]);
+  }, [user, authLoading, reloadKey]);
+
+  const [reportTarget, setReportTarget] = useState<SportEvent | null>(null);
+  const [adminOpen, setAdminOpen] = useState(false);
+  const [adminNotes, setAdminNotes] = useState<Record<string, string>>({});
+  const [openReports, setOpenReports] = useState(0);
+  const isAdmin = user?.is_admin ?? false;
+  useEffect(() => {
+    if (!isAdmin) return;
+    api
+      .adminReports()
+      .then((list) => setOpenReports(list.filter((e) => e.reports.length > 0).length))
+      .catch(() => undefined);
+  }, [isAdmin, reloadKey]);
 
   const allEvents = useMemo<SportEvent[]>(
     () =>
-      [...(eventsData as SportEvent[]), ...userEvents].sort((a, b) =>
+      [...scrapedEvents, ...userEvents].sort((a, b) =>
         (a.event_date ?? "9999").localeCompare(b.event_date ?? "9999")
       ),
-    [userEvents]
+    [scrapedEvents, userEvents]
   );
   const userEventsById = useMemo(() => new Map(userEvents.map((e) => [e.id, e])), [userEvents]);
   const today = todayIsoLocal();
@@ -155,6 +187,18 @@ export default function App() {
     setAddEventOpen(false);
   }, []);
 
+  const [editTarget, setEditTarget] = useState<UserEvent | null>(null);
+  const [returnToPanel, setReturnToPanel] = useState(false);
+  const handleEventEdited = useCallback(
+    (saved: UserEvent) => {
+      setUserEvents((prev) => prev.map((e) => (e.id === saved.id ? saved : e)));
+      setEditTarget(null);
+      if (returnToPanel) setAdminOpen(true); // edycja z panelu zgłoszeń – wracamy do decyzji
+      setReturnToPanel(false);
+    },
+    [returnToPanel]
+  );
+
   const handleDeleteUserEvent = async (event: UserEvent) => {
     if (!window.confirm(`Usunąć wydarzenie „${event.title}”?`)) return;
     setSaveError(null);
@@ -191,9 +235,16 @@ export default function App() {
               Liczba wydarzeń:{" "}
               <strong className="text-foreground">{filteredEvents.length}</strong>
             </span>
+            <ThemeToggle />
             {!authLoading &&
               (user ? (
                 <>
+                  {isAdmin && (
+                    <Button size="sm" variant={openReports > 0 ? "destructive" : "outline"} onClick={() => setAdminOpen(true)}>
+                      <Flag className="mr-1 h-4 w-4" />
+                      Zgłoszenia{openReports > 0 && ` (${openReports})`}
+                    </Button>
+                  )}
                   <Button size="sm" onClick={() => setAddEventOpen(true)}>
                     <Plus className="mr-1 h-4 w-4" />
                     Dodaj wydarzenie
@@ -339,11 +390,25 @@ export default function App() {
                   ? () => void handleDeleteUserEvent(userEventsById.get(eventId(event))!)
                   : undefined
               }
+              onEdit={
+                userEventsById.get(eventId(event))?.can_edit
+                  ? () => setEditTarget(userEventsById.get(eventId(event))!)
+                  : undefined
+              }
+              onReport={() => setReportTarget(event)}
+              hidden={userEventsById.get(eventId(event))?.hidden}
             />
           ))}
         </section>
 
-        {filteredEvents.length === 0 && (
+        {eventsStatus === "loading" && <p className="text-sm text-muted-foreground">Ładowanie wydarzeń…</p>}
+        {eventsStatus === "error" && (
+          <p role="alert" className="text-sm text-destructive">
+            Nie udało się pobrać wydarzeń. Odśwież stronę za chwilę.
+          </p>
+        )}
+
+        {eventsStatus === "ok" && filteredEvents.length === 0 && (
           <p className="text-sm text-muted-foreground">
             {showSavedOnly && savedVisibleCount === 0
               ? "Nie masz jeszcze zapisanych nadchodzących wydarzeń. Kliknij „Zapisz” na karcie wydarzenia."
@@ -352,8 +417,48 @@ export default function App() {
         )}
       </main>
       <AuthDialog />
+      {reportTarget && (
+        <ReportDialog
+          eventId={eventId(reportTarget)}
+          eventTitle={reportTarget.title}
+          loggedIn={user !== null}
+          onClose={() => setReportTarget(null)}
+          onReported={(hidden) => (hidden || isAdmin) && reload()}
+        />
+      )}
+      {adminOpen && isAdmin && (
+        <AdminReportsDialog
+          onClose={() => setAdminOpen(false)}
+          onEdit={(id) => {
+            const target = userEventsById.get(id);
+            if (!target) return;
+            setAdminOpen(false);
+            setReturnToPanel(true);
+            setEditTarget(target);
+          }}
+          canEdit={(id) => userEventsById.has(id)}
+          notes={adminNotes}
+          setNotes={setAdminNotes}
+          onChanged={(remaining) => {
+            setOpenReports(remaining);
+            reload();
+          }}
+        />
+      )}
       {addEventOpen && user && (
-        <AddEventDialog onClose={() => setAddEventOpen(false)} onCreated={handleEventCreated} />
+        <AddEventDialog onClose={() => setAddEventOpen(false)} onSaved={handleEventCreated} />
+      )}
+      {editTarget && user && (
+        <AddEventDialog
+          editing={editTarget}
+          editingAsAdmin={isAdmin && editTarget.added_by !== user.username}
+          onClose={() => {
+            setEditTarget(null);
+            if (returnToPanel) setAdminOpen(true);
+            setReturnToPanel(false);
+          }}
+          onSaved={handleEventEdited}
+        />
       )}
     </div>
   );

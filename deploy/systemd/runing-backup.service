@@ -1,0 +1,9 @@
+[Unit]
+Description=RUN.ING – kopia zapasowa baz danych
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=DATA_DIR=@DATA_DIR@
+ExecStart=/usr/bin/env bash "@REPO_DIR@/deploy/backup.sh"

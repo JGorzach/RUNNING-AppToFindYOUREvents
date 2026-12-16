@@ -40,6 +40,11 @@ def init_db() -> None:
                 saved_at TEXT NOT NULL,
                 PRIMARY KEY (user_id, event_id)
             );
+            CREATE TABLE IF NOT EXISTS email_verifications (
+                token_hash TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                expires_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS password_resets (
                 token_hash TEXT PRIMARY KEY,
                 user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -61,6 +66,28 @@ def init_db() -> None:
                 summary TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+            -- zgłoszenia problemów z wydarzeniami (zły link, dane osobowe, ...)
+            CREATE TABLE IF NOT EXISTS event_reports (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id TEXT NOT NULL,
+                event_title TEXT NOT NULL,
+                event_url TEXT,
+                reason TEXT NOT NULL,
+                details TEXT,
+                reporter_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                reporter_key TEXT NOT NULL,   -- "u:<id>" albo "ip:<hash>" (bez jawnego IP)
+                created_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open',   -- open / accepted / dismissed
+                resolved_at TEXT
+            );
+            -- wydarzenia ukryte (automatycznie po zgłoszeniach albo przez administratora);
+            -- dotyczy też wydarzeń ze scrapera – ich id (event_key) jest stałe między scrapowaniami
+            CREATE TABLE IF NOT EXISTS hidden_events (
+                event_id TEXT PRIMARY KEY,
+                auto INTEGER NOT NULL,        -- 1 = ukryte automatycznie, czeka na decyzję administratora
+                hidden_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_reports_event ON event_reports(event_id, status);
             CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
             CREATE INDEX IF NOT EXISTS idx_user_events_date ON user_events(event_date);
             """
@@ -69,6 +96,13 @@ def init_db() -> None:
         if "username" not in _columns(conn, "users"):
             conn.execute("ALTER TABLE users ADD COLUMN username TEXT")
             conn.execute("UPDATE users SET username = 'uzytkownik' || id WHERE username IS NULL")
+        # migracja: potwierdzanie adresu e-mail; konta sprzed tej zmiany uznajemy za potwierdzone
+        if "email_verified" not in _columns(conn, "users"):
+            conn.execute("ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0")
+            conn.execute("UPDATE users SET email_verified = 1")
+        # migracja: data ostatniej edycji wydarzenia użytkownika
+        if "updated_at" not in _columns(conn, "user_events"):
+            conn.execute("ALTER TABLE user_events ADD COLUMN updated_at TEXT")
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username COLLATE NOCASE)"
         )

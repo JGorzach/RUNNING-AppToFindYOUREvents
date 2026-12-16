@@ -1,0 +1,9 @@
+[Unit]
+Description=RUN.ING – kopia zapasowa codziennie
+
+[Timer]
+OnCalendar=*-*-* 03:15
+Persistent=true
+
+[Install]
+WantedBy=timers.target

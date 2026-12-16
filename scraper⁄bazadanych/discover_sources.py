@@ -21,7 +21,7 @@ except ImportError:
 
 # --- ŚCIEŻKI I KONFIGURACJA ---
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "wydarzenia.db")
+DB_PATH = os.getenv("SCRAPER_DB_PATH", os.path.join(BASE_DIR, "wydarzenia.db"))
 PREVIEW_TXT = os.path.join(BASE_DIR, "zrodla_podglad.txt")
 MANUAL_SEEDS_TXT = os.path.join(BASE_DIR, "moje_zrodla.txt")  # Opcjonalna własna lista URL (1 na linię)
 

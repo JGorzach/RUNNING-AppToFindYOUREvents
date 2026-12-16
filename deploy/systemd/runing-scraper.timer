@@ -1,0 +1,11 @@
+[Unit]
+Description=RUN.ING – scraper 2 razy dziennie
+
+[Timer]
+OnCalendar=*-*-* 06:30,18:30
+# jeśli laptop był wyłączony o tej porze, scraper ruszy zaraz po włączeniu
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

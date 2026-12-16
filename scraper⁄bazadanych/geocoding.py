@@ -26,7 +26,7 @@ from urllib.parse import urlparse
 import httpx
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "wydarzenia.db")
+DB_PATH = os.getenv("SCRAPER_DB_PATH", os.path.join(BASE_DIR, "wydarzenia.db"))
 
 CONTACT_EMAIL = os.getenv("CONTACT_EMAIL", "kontakt-nie-ustawiono@example.com")
 GEOCODER_USER_AGENT = f"GminySportEventsAggregator/2.1 geocoder (+mailto:{CONTACT_EMAIL})"
