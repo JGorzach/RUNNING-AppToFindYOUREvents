@@ -47,3 +47,10 @@ Konta zapisują się w `backend/users.db` (nie trafia do repozytorium).
 Rejestracja wymaga potwierdzenia adresu: konto działa dopiero po kliknięciu linku aktywacyjnego z maila (ważny 48 h). Niepotwierdzone konta są usuwane po 48 h, a ponowna rejestracja na ten sam adres nadpisuje niepotwierdzone konto – nikt nie zablokuje cudzego maila.
 
 Funkcje kont: rejestracja (e-mail, nazwa użytkownika, hasło), logowanie e-mailem lub nazwą, reset hasła mailem, zapisywanie wydarzeń, dodawanie własnych wydarzeń (widoczne od razu, z nazwą autora; autor i admin mogą je usunąć).
+
+## Źródła danych
+
+Lista miejscowości w filtrze lokalizacji (`frontend/src/data/miejscowosci.json`): Państwowy Rejestr Nazw
+Geograficznych (PRNG, GUGiK), w opracowaniu paczki npm [polskie-miejscowosci](https://github.com/jjbartek/polskie-miejscowosci).
+Plik generuje `frontend/scripts/generate_localities.py` (instrukcja w samym skrypcie).
+

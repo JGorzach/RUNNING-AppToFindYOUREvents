@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { EventCard, type SportEvent } from "./components/EventCard";
 import { Button } from "@/components/ui/button";
 import { Bookmark, Flag, LocateFixed, LogOut, MapPin, Plus, UserRound } from "lucide-react";
-import { CITIES, distanceKm, resolveEventCity, type Coords } from "@/lib/geo";
+import { distanceKm, resolveEventCity, type Coords } from "@/lib/geo";
+import { LocationPicker, type Place } from "@/components/LocationPicker";
 import { useAuth } from "@/auth/AuthContext";
 import { AuthDialog } from "@/auth/AuthDialog";
 import { AddEventDialog } from "@/components/AddEventDialog";
@@ -12,8 +13,17 @@ import { AdminReportsDialog } from "@/components/AdminReportsDialog";
 import { api, type UserEvent } from "@/lib/api";
 
 const ALL = "wszystkie";
-const NO_ORIGIN = "";
-const GEO_ORIGIN = "__geo__";
+const ORIGIN_KEY = "origin"; // wybrana miejscowość zapamiętana w przeglądarce
+
+function loadSavedOrigin(): Place | null {
+  try {
+    const raw = localStorage.getItem(ORIGIN_KEY);
+    const place = raw ? (JSON.parse(raw) as Place) : null;
+    return place && typeof place.lat === "number" && typeof place.lon === "number" ? place : null;
+  } catch {
+    return null;
+  }
+}
 const RADIUS_OPTIONS = [10, 25, 50, 75, 100, 150, 200, 300];
 
 /** Stały identyfikator wydarzenia (id z eksportu scrapera; dla starszych danych – złożony klucz). */
@@ -103,8 +113,17 @@ export default function App() {
   const [saveError, setSaveError] = useState<string | null>(null);
   const showSavedOnly = savedOnly && user !== null;
   const [selectedDiscipline, setSelectedDiscipline] = useState<string>(ALL);
-  const [origin, setOrigin] = useState<string>(NO_ORIGIN);
-  const [geoCoords, setGeoCoords] = useState<Coords | null>(null);
+  const [origin, setOriginState] = useState<Place | null>(loadSavedOrigin);
+  const setOrigin = (place: Place | null) => {
+    setOriginState(place);
+    try {
+      // „Moja lokalizacja” (GPS) nie jest zapamiętywana – tylko miejscowość wybrana z listy
+      if (place?.detail) localStorage.setItem(ORIGIN_KEY, JSON.stringify(place));
+      else localStorage.removeItem(ORIGIN_KEY);
+    } catch {
+      /* tryb prywatny – trudno */
+    }
+  };
   const [geoError, setGeoError] = useState<string | null>(null);
   const [radiusKm, setRadiusKm] = useState<number>(50);
 
@@ -124,10 +143,7 @@ export default function App() {
     [events]
   );
 
-  const originCoords: Coords | null =
-    origin === GEO_ORIGIN
-      ? geoCoords
-      : CITIES.find((c) => c.name === origin) ?? null;
+  const originCoords: Coords | null = origin;
 
   const handleMyLocation = () => {
     if (!navigator.geolocation) {
@@ -137,8 +153,7 @@ export default function App() {
     setGeoError(null);
     navigator.geolocation.getCurrentPosition(
       (pos) => {
-        setGeoCoords({ lat: pos.coords.latitude, lon: pos.coords.longitude });
-        setOrigin(GEO_ORIGIN);
+        setOrigin({ name: "Moja lokalizacja", detail: null, lat: pos.coords.latitude, lon: pos.coords.longitude });
       },
       () => setGeoError("Nie udało się pobrać lokalizacji (brak zgody lub błąd).")
     );
@@ -321,22 +336,10 @@ export default function App() {
 
         {/* FILTR LOKALIZACJI */}
         <div className="flex flex-col gap-3 rounded-lg border bg-card p-4 sm:flex-row sm:flex-wrap sm:items-end">
-          <label className="flex flex-col gap-1 text-sm">
-            <span className="font-medium">Twoje miasto</span>
-            <select
-              className="h-9 rounded-md border bg-background px-3 text-sm"
-              value={origin}
-              onChange={(e) => setOrigin(e.target.value)}
-            >
-              <option value={NO_ORIGIN}>Dowolna lokalizacja</option>
-              {geoCoords && <option value={GEO_ORIGIN}>Moja lokalizacja</option>}
-              {CITIES.map((c) => (
-                <option key={c.name} value={c.name}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
-          </label>
+          <div className="flex flex-col gap-1 text-sm">
+            <span className="font-medium">Twoja miejscowość</span>
+            <LocationPicker value={origin} onChange={setOrigin} />
+          </div>
 
           <Button type="button" size="sm" variant="outline" onClick={handleMyLocation}>
             <LocateFixed className="mr-1 h-4 w-4" />
@@ -361,13 +364,13 @@ export default function App() {
 
           <p className="flex items-center gap-1 text-xs text-muted-foreground sm:basis-full">
             <MapPin className="h-3.5 w-3.5" />
-            {originCoords
-              ? `Odległość w linii prostej od centrum miasta.${
+            {origin
+              ? `Odległość w linii prostej od: ${origin.name}${origin.detail ? ` (${origin.detail})` : ""}.${
                   unlocatedCount > 0
                     ? ` Pominięto ${unlocatedCount} wydarz. bez ustalonej lokalizacji.`
                     : ""
                 }`
-              : "Wybierz miasto, aby filtrować wydarzenia po odległości."}
+              : "Wpisz miasto lub wieś, aby filtrować wydarzenia po odległości."}
           </p>
           {geoError && <p className="text-xs text-destructive sm:basis-full">{geoError}</p>}
         </div>
